@@ -185,6 +185,13 @@ ice_rx_csum(struct ice_rx_ring *ring, struct sk_buff *skb,
 		 * rx_status1 layout to indicate that the extracted data from
 		 * the packet is valid.
 		 */
+#ifdef ICE_ADD_PROBES
+		ipv4 = (decoded.outer_ip == ICE_RX_PTYPE_OUTER_IP) &&
+		       (decoded.outer_ip_ver ==
+			ICE_RX_PTYPE_OUTER_IPV4);
+		ice_rx_extra_counters(ring->vsi, rx_status0,
+				      decoded.inner_prot, ipv4);
+#endif /* ICE_ADD_PROBES */
 		if (rx_status1 & BIT(ICE_RX_FLEX_DESC_STATUS1_L2TAG2P_S))
 #ifdef ICE_ADD_PROBES
 			return ice_rx_gcs(skb, rx_desc, ring);

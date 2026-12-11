@@ -394,18 +394,13 @@ static void ice_ena_vf_mappings(struct ice_vf *vf)
 void ice_calc_vf_reg_idx(struct ice_vf *vf, struct ice_q_vector *q_vector,
 			 u8 __maybe_unused tc)
 {
-	struct ice_pf *pf;
-
 	if (!vf || !q_vector)
 		return;
-
-	pf = vf->pf;
 
 	/* always add one to account for the OICR being the first MSIX */
 	q_vector->vf_reg_idx = q_vector->v_idx + ICE_NONQ_VECS_VF;
 	q_vector->vf_reg_idx += vf->ch[tc].offset;
-	q_vector->reg_idx = pf->sriov_base_vector + vf->num_msix * vf->vf_id +
-			    q_vector->vf_reg_idx;
+	q_vector->reg_idx = vf->first_vector_idx + q_vector->vf_reg_idx;
 }
 
 /**
@@ -794,7 +789,8 @@ static void ice_sriov_post_vsi_rebuild(struct ice_vf *vf)
 static struct ice_q_vector *ice_sriov_get_q_vector(struct ice_vsi *vsi,
 						   u16 vector_id)
 {
-	if (!vsi || !vsi->q_vectors || vector_id < ICE_NONQ_VECS_VF)
+	if (!vsi || !vsi->q_vectors || vector_id < ICE_NONQ_VECS_VF ||
+	    vector_id - ICE_NONQ_VECS_VF >= vsi->num_q_vectors)
 		return NULL;
 
 	/* Subtract non queue vector from vector_id passed by VF
@@ -843,7 +839,7 @@ static void ice_sriov_clear_aeq_irq_map(struct ice_vf *vf)
  * @vf: VF used to clear the mapping
  *
  * Clear any RDMA IRQ mapping that a VF might have requested. Since the number
- * of CEQ indices are never greater than the num_msix_per_vf just clear all CEQ
+ * of CEQ indices are never greater than the VF's num_msix just clear all CEQ
  * indices that are possibly associated to this VF. Also clear the AEQ for this
  * VF. Doing it this way prevents the need to cache the configuration received
  * on VIRTCHNL_OP_CONFIG_RMDA_IRQ_MAP since VIRTCHNL_OP_RELEASE_RDMA_IRQ_MAP is
@@ -1201,6 +1197,37 @@ ice_sriov_free_irqs(struct ice_pf *pf, struct ice_vf *vf)
 			    vf->vf_id + ICE_RES_VF_BASE_VEC_ID);
 }
 
+static void ice_vf_vsi_update_reg_idx(struct ice_vf *vf, struct ice_vsi *vsi)
+{
+	int i;
+
+	if (!vsi || !vsi->q_vectors)
+		return;
+
+	ice_for_each_q_vector(vsi, i) {
+		struct ice_q_vector *q_vector = vsi->q_vectors[i];
+
+		if (q_vector)
+			q_vector->reg_idx = vf->first_vector_idx +
+					    q_vector->vf_reg_idx;
+	}
+}
+
+static void ice_vf_update_reg_idx(struct ice_vf *vf)
+{
+	u8 tc;
+
+	ice_vf_vsi_update_reg_idx(vf, ice_get_vf_vsi(vf));
+	if (!ice_is_vf_adq_ena(vf))
+		return;
+
+	for (tc = ICE_VF_CHNL_START_TC; tc < vf->num_tc; tc++) {
+		if (ice_vf_adq_vsi_valid(vf, tc))
+			ice_vf_vsi_update_reg_idx(vf,
+						  ice_get_vf_adq_vsi(vf, tc));
+	}
+}
+
 static void ice_remap_vf_msix(struct ice_pf *pf, int configured_id)
 {
 	struct ice_vf *tmp_vf;
@@ -1209,11 +1236,18 @@ static void ice_remap_vf_msix(struct ice_pf *pf, int configured_id)
 	/* For better irqs usage try to remap irqs of VFs
 	 * that aren't working yet
 	 */
+	mutex_lock(&pf->vfs.table_lock);
 	ice_for_each_vf(pf, bkt, tmp_vf) {
 		/* skip already configured or working VF*/
-		if (configured_id == tmp_vf->vf_id ||
-		    test_bit(ICE_VF_STATE_ACTIVE, tmp_vf->vf_states))
+		if (configured_id == tmp_vf->vf_id)
 			continue;
+
+		if (!mutex_trylock(&tmp_vf->cfg_lock))
+			continue;
+		if (test_bit(ICE_VF_STATE_ACTIVE, tmp_vf->vf_states)) {
+			mutex_unlock(&tmp_vf->cfg_lock);
+			continue;
+		}
 
 		ice_dis_vf_mappings(tmp_vf);
 		ice_sriov_free_irqs(pf, tmp_vf);
@@ -1226,11 +1260,11 @@ static void ice_remap_vf_msix(struct ice_pf *pf, int configured_id)
 		tmp_vf->first_vector_idx = ice_sriov_get_irqs(pf,
 							      tmp_vf->num_msix,
 							      tmp_vf->vf_id);
-		/* there is no need to rebuild VSI as we are only changing the
-		 * vector indexes not amount of MSI-X or queues
-		 */
+		ice_vf_update_reg_idx(tmp_vf);
 		ice_ena_vf_mappings(tmp_vf);
+		mutex_unlock(&tmp_vf->cfg_lock);
 	}
+	mutex_unlock(&pf->vfs.table_lock);
 }
 
 /**
@@ -1274,8 +1308,11 @@ int ice_sriov_set_msix_vec_count(struct pci_dev *vf_dev, int msix_vec_count)
 	if (!vf)
 		return -ENOENT;
 
+	mutex_lock(&vf->cfg_lock);
+
 	vsi = ice_get_vf_vsi(vf);
 	if (!vsi) {
+		mutex_unlock(&vf->cfg_lock);
 		ice_put_vf(vf);
 		return -ENOENT;
 	}
@@ -1290,6 +1327,7 @@ int ice_sriov_set_msix_vec_count(struct pci_dev *vf_dev, int msix_vec_count)
 
 	if (msix_vec_count < ICE_MIN_INTR_PER_VF ||
 	    msix_vec_count > avail_msix) {
+		mutex_unlock(&vf->cfg_lock);
 		ice_put_vf(vf);
 		return -ENOSPC;
 	}
@@ -1314,6 +1352,7 @@ int ice_sriov_set_msix_vec_count(struct pci_dev *vf_dev, int msix_vec_count)
 		 vf->vf_id, vf->num_msix, vf->num_vf_qs);
 
 	ice_ena_vf_mappings(vf);
+	mutex_unlock(&vf->cfg_lock);
 	ice_remap_vf_msix(pf, vf->vf_id);
 	ice_put_vf(vf);
 
@@ -1330,9 +1369,12 @@ unroll:
 	if (needs_rebuild) {
 		ice_vf_reconfig_vsi(vf);
 		ice_vf_init_host_cfg(vf, vsi);
+	} else {
+		ice_vf_update_reg_idx(vf);
 	}
 
 	ice_ena_vf_mappings(vf);
+	mutex_unlock(&vf->cfg_lock);
 	ice_put_vf(vf);
 
 	return -ENOSPC;

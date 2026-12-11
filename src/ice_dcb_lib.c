@@ -386,7 +386,12 @@ int ice_pf_dcb_cfg(struct ice_pf *pf, struct ice_dcbx_cfg *new_cfg, bool locked)
 			dev_err(dev, "Cannot enable feature DCB because HQoS HW offload mode is currently enabled\n");
 			return -EBUSY;
 		}
+		/* devl_lock nests outside RTNL, see ice_probe() */
+		if (locked)
+			rtnl_unlock();
 		ice_tear_down_devlink_rate_tree(pf);
+		if (locked)
+			rtnl_lock();
 #endif /*HAVE_DEVLINK_RATE_NODE_CREATE */
 		set_bit(ICE_FLAG_DCB_ENA, pf->flags);
 	} else {
@@ -455,7 +460,8 @@ int ice_pf_dcb_cfg(struct ice_pf *pf, struct ice_dcbx_cfg *new_cfg, bool locked)
 		goto out;
 	}
 
-	ice_pf_dcb_recfg(pf, locked);
+	/* RTNL is held at this point no matter what the caller did */
+	ice_pf_dcb_recfg(pf, true);
 
 out:
 	/* enable previously downed VSIs */
@@ -551,11 +557,11 @@ void ice_dcb_rebuild(struct ice_pf *pf)
 {
 	struct ice_aqc_port_ets_elem buf = { 0 };
 	struct device *dev = ice_pf_to_dev(pf);
-	struct ice_dcbx_cfg *err_cfg;
+	struct ice_dcbx_cfg *dcbcfg;
 	int ret;
 
 	ret = ice_query_port_ets(pf->hw.port_info, &buf, sizeof(buf), NULL);
-	mutex_lock(&pf->tc_mutex);
+	rtnl_lock();
 	if (ret) {
 		dev_err(dev, "Query Port ETS failed\n");
 		goto dcb_error;
@@ -563,6 +569,18 @@ void ice_dcb_rebuild(struct ice_pf *pf)
 
 	if (!pf->hw.port_info->qos_cfg.is_sw_lldp)
 		ice_cfg_etsrec_defaults(pf->hw.port_info);
+
+	/* a reset deeper than PFR returns FW to VLAN based PFC */
+	if (pf->hw.port_info->qos_cfg.local_dcbx_cfg.pfc_mode ==
+	    ICE_QOS_MODE_DSCP) {
+		ret = ice_aq_set_pfc_mode(&pf->hw, ICE_AQC_PFC_DSCP_BASED_PFC,
+					  NULL);
+		if (ret) {
+			dev_err(dev, "Failed to restore DSCP PFC mode in rebuild %d\n",
+				ret);
+			goto dcb_error;
+		}
+	}
 
 	ret = ice_set_dcb_cfg(pf->hw.port_info);
 	if (ret) {
@@ -585,32 +603,27 @@ void ice_dcb_rebuild(struct ice_pf *pf)
 		goto dcb_error;
 	}
 
-	mutex_unlock(&pf->tc_mutex);
+	rtnl_unlock();
 
 	return;
 
 dcb_error:
 	dev_err(dev, "Disabling DCB until new settings occur\n");
-	err_cfg = kzalloc(sizeof(*err_cfg), GFP_KERNEL);
-	if (!err_cfg) {
-		mutex_unlock(&pf->tc_mutex);
-		return;
-	}
+	/* the VSIs are not rebuilt yet, their rebuild picks this config up */
+	dcbcfg = &pf->hw.port_info->qos_cfg.local_dcbx_cfg;
+	memset(dcbcfg, 0, sizeof(*dcbcfg));
+	dcbcfg->etscfg.willing = true;
+	dcbcfg->etscfg.tcbwtable[0] = ICE_TC_MAX_BW;
+	dcbcfg->etscfg.tsatable[0] = ICE_IEEE_TSA_ETS;
+	memcpy(&dcbcfg->etsrec, &dcbcfg->etscfg, sizeof(dcbcfg->etsrec));
+	clear_bit(ICE_FLAG_DCB_ENA, pf->flags);
 
-	err_cfg->etscfg.willing = true;
-	err_cfg->etscfg.tcbwtable[0] = ICE_TC_MAX_BW;
-	err_cfg->etscfg.tsatable[0] = ICE_IEEE_TSA_ETS;
-	memcpy(&err_cfg->etsrec, &err_cfg->etscfg, sizeof(err_cfg->etsrec));
-	/* Coverity warns the return code of ice_pf_dcb_cfg() is not checked
-	 * here as is done for other calls to that function. That check is
-	 * not necessary since this is in this function's error cleanup path.
-	 * Suppress the Coverity warning with the following comment...
-	 */
-	/* coverity[check_return] */
-	ice_pf_dcb_cfg(pf, err_cfg, false);
-	kfree(err_cfg);
+	if (pf->hw.port_info->qos_cfg.is_sw_lldp &&
+	    (ice_aq_set_pfc_mode(&pf->hw, ICE_AQC_PFC_VLAN_BASED_PFC, NULL) ||
+	     ice_set_dcb_cfg(pf->hw.port_info)))
+		dev_err(dev, "Failed to set default DCB config in rebuild\n");
 
-	mutex_unlock(&pf->tc_mutex);
+	rtnl_unlock();
 }
 
 /**
@@ -969,6 +982,15 @@ ice_tx_prepare_vlan_flags_dcb(struct ice_tx_ring *tx_ring,
 	if (!test_bit(ICE_FLAG_DCB_ENA, tx_ring->vsi->back->flags))
 		return;
 
+	/* L3 DSCP mode classifies by DSCP; never priority-tag an untagged
+	 * frame
+	 */
+	if (tx_ring->vsi->port_info->qos_cfg.local_dcbx_cfg.pfc_mode ==
+	    ICE_QOS_MODE_DSCP &&
+	    !(first->tx_flags & (ICE_TX_FLAGS_HW_VLAN |
+				 ICE_TX_FLAGS_HW_OUTER_SINGLE_VLAN)))
+		return;
+
 	/* Insert 802.1p priority into VLAN header */
 	if ((first->tx_flags & ICE_TX_FLAGS_HW_VLAN ||
 	     first->tx_flags & ICE_TX_FLAGS_HW_OUTER_SINGLE_VLAN) ||
@@ -1106,7 +1128,7 @@ ice_dcb_process_lldp_set_mib_change(struct ice_pf *pf,
 	}
 
 	/* That a DCB change has happened is now determined */
-	mutex_lock(&pf->tc_mutex);
+	rtnl_lock();
 
 	/* store the old configuration */
 	tmp_dcbx_cfg = pi->qos_cfg.local_dcbx_cfg;
@@ -1165,7 +1187,12 @@ ice_dcb_process_lldp_set_mib_change(struct ice_pf *pf,
 		ievent = kzalloc(sizeof(*ievent), GFP_KERNEL);
 		if (ievent) {
 			set_bit(IIDC_EVENT_BEFORE_TC_CHANGE, ievent->type);
+			/* Drop RTNL while notifying aux drivers, see
+			 * ice_pf_dcb_cfg() for the AB-BA details.
+			 */
+			rtnl_unlock();
 			ICE_SEND_EVENT_TO_AUXS(pf, ievent);
+			rtnl_lock();
 			kfree(ievent);
 		}
 	}
@@ -1176,14 +1203,13 @@ ice_dcb_process_lldp_set_mib_change(struct ice_pf *pf,
 		pending_handled = true;
 	}
 
-	rtnl_lock();
 	/* disable VSIs affected by DCB changes */
 	ice_dcb_ena_dis_vsi(pf, false, true);
 
 	ret = ice_query_port_ets(pi, &buf, sizeof(buf), NULL);
 	if (ret) {
 		dev_err(dev, "Query Port ETS failed\n");
-		goto unlock_rtnl;
+		goto out;
 	}
 
 	/* changes in configuration update VSI */
@@ -1191,10 +1217,8 @@ ice_dcb_process_lldp_set_mib_change(struct ice_pf *pf,
 
 	/* enable previously downed VSIs */
 	ice_dcb_ena_dis_vsi(pf, true, true);
-unlock_rtnl:
-	rtnl_unlock();
 out:
-	mutex_unlock(&pf->tc_mutex);
+	rtnl_unlock();
 
 	/* Send Execute Pending MIB Change event if it is a Pending event */
 	if (!pending_handled)

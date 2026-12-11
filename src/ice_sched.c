@@ -2169,20 +2169,25 @@ static void ice_sched_rm_agg_vsi_info(struct ice_port_info *pi, u16 vsi_handle)
 }
 
 /**
- * ice_sched_is_leaf_node_present - check for a leaf node in the sub-tree
+ * ice_sched_is_leaf_node_present - check for a leaf node owned by
+ * owner in the sub-tree
  * @node: pointer to the sub-tree node
+ * @owner: LAN or RDMA
  *
- * This function checks for a leaf node presence in a given sub-tree node.
+ * This function checks for a leaf node belonging to the given owner in a
+ * given sub-tree node.
  */
-static bool ice_sched_is_leaf_node_present(struct ice_sched_node *node)
+static bool
+ice_sched_is_leaf_node_present(struct ice_sched_node *node, u8 owner)
 {
 	u8 i;
 
 	for (i = 0; i < node->num_children; i++)
-		if (ice_sched_is_leaf_node_present(node->children[i]))
+		if (ice_sched_is_leaf_node_present(node->children[i], owner))
 			return true;
-	/* check for a leaf node */
-	return (node->info.data.elem_type == ICE_AQC_ELEM_TYPE_LEAF);
+	/* check for a leaf node that belongs to the requested owner */
+	return (node->info.data.elem_type == ICE_AQC_ELEM_TYPE_LEAF &&
+		node->owner == owner);
 }
 
 /**
@@ -2222,7 +2227,7 @@ ice_sched_rm_vsi_cfg(struct ice_port_info *pi, u16 vsi_handle, u8 owner)
 		if (!vsi_node)
 			continue;
 
-		if (ice_sched_is_leaf_node_present(vsi_node)) {
+		if (ice_sched_is_leaf_node_present(vsi_node, owner)) {
 			ice_debug(pi->hw, ICE_DBG_SCHED, "VSI has leaf nodes in TC %d\n", i);
 			status = -EBUSY;
 			goto exit_sched_rm_vsi_cfg;

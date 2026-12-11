@@ -4702,6 +4702,50 @@ ice_get_rss_hash_opt(struct ice_vsi *vsi, struct ethtool_rxnfc *nfc)
 		nfc->data |= (u64)RXH_L4_B_2_3;
 }
 
+#ifdef HAVE_ETHTOOL_RXFH_FIELDS
+/**
+ * ice_get_rxfh_fields - get header fields used for flow hashing
+ * @netdev: network interface device structure
+ * @fields: ethtool rxfh fields to populate
+ *
+ * Newer kernels route ETHTOOL_GRXFH through this op instead of get_rxnfc.
+ */
+static int
+ice_get_rxfh_fields(struct net_device *netdev,
+		    struct ethtool_rxfh_fields *fields)
+{
+	struct ice_netdev_priv *np = netdev_priv(netdev);
+	struct ethtool_rxnfc nfc = { .flow_type = fields->flow_type };
+
+	ice_get_rss_hash_opt(np->vsi, &nfc);
+	fields->data = nfc.data;
+
+	return 0;
+}
+
+/**
+ * ice_set_rxfh_fields - set header fields used for flow hashing
+ * @netdev: network interface device structure
+ * @fields: ethtool rxfh fields to configure
+ * @extack: netlink extended ACK, unused
+ *
+ * Newer kernels route ETHTOOL_SRXFH through this op instead of set_rxnfc.
+ */
+static int
+ice_set_rxfh_fields(struct net_device *netdev,
+		    const struct ethtool_rxfh_fields *fields,
+		    struct netlink_ext_ack __always_unused *extack)
+{
+	struct ice_netdev_priv *np = netdev_priv(netdev);
+	struct ethtool_rxnfc nfc = {
+		.flow_type = fields->flow_type,
+		.data = fields->data,
+	};
+
+	return ice_set_rss_hash_opt(np->vsi, &nfc);
+}
+#endif /* HAVE_ETHTOOL_RXFH_FIELDS */
+
 /**
  * ice_set_rxnfc - command to set Rx flow rules.
  * @netdev: network interface device structure
@@ -6634,6 +6678,10 @@ static const struct ethtool_ops ice_ethtool_ops = {
 #ifdef HAVE_ETHTOOL_GET_RX_RING_COUNT
 	.get_rx_ring_count	= ice_get_rx_ring_count,
 #endif /* HAVE_ETHTOOL_GET_RX_RING_COUNT */
+#if defined(HAVE_ETHTOOL_RXFH_FIELDS)
+	.get_rxfh_fields	= ice_get_rxfh_fields,
+	.set_rxfh_fields	= ice_set_rxfh_fields,
+#endif /* HAVE_ETHTOOL_RXFH_FIELDS && !NO_RSS_SUPPORT */
 #endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
 	.get_channels		= ice_get_channels,
 	.set_channels		= ice_set_channels,

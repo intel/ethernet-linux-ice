@@ -31,9 +31,9 @@
 
 #define DRV_VERSION_MAJOR 2
 #define DRV_VERSION_MINOR 7
-#define DRV_VERSION_BUILD 6
+#define DRV_VERSION_BUILD 14
 
-#define DRV_VERSION	"2.7.6"
+#define DRV_VERSION	"2.7.14"
 #define DRV_SUMMARY	"Intel(R) Ethernet Connection E800 Series Linux Driver"
 #ifdef ICE_ADD_PROBES
 #define DRV_VERSION_EXTRA "_probes"
@@ -878,6 +878,24 @@ static void ice_udp_tunnel_prepare(struct ice_pf *pf)
 }
 #endif /* HAVE_UDP_TUNNEL_NIC_INFO */
 
+/**
+ * ice_clear_sw_switch_recipes - clear switch recipes
+ * @pf: board private structure
+ *
+ * Mark switch recipes as not created in sw structures. There are cases where
+ * rules (especially advanced rules) need to be restored, either re-read from
+ * hardware or added again. For example after the reset. 'recp_created' flag
+ * prevents from doing that and need to be cleared upfront.
+ */
+static void ice_clear_sw_switch_recipes(struct ice_pf *pf)
+{
+	struct ice_sw_recipe *recp;
+
+	recp = pf->hw.switch_info->recp_list;
+	for (int i = 0; i < ICE_MAX_NUM_RECIPES; i++)
+		recp[i].recp_created = false;
+}
+
 #ifdef HAVE_TC_SETUP_CLSFLOWER
 /**
  * ice_remove_tc_fltrs - clear TC filters configuration
@@ -927,24 +945,6 @@ static void ice_remove_tc_fltrs(struct ice_pf *pf, bool remove_from_list)
 }
 
 #endif /* HAVE_TC_SETUP_CLSFLOWER */
-/**
- * ice_clear_sw_switch_recipes - clear switch recipes
- * @pf: board private structure
- *
- * Mark switch recipes as not created in sw structures. There are cases where
- * rules (especially advanced rules) need to be restored, either re-read from
- * hardware or added again. For example after the reset. 'recp_created' flag
- * prevents from doing that and need to be cleared upfront.
- */
-static void ice_clear_sw_switch_recipes(struct ice_pf *pf)
-{
-	struct ice_sw_recipe *recp;
-	u8 i;
-
-	recp = pf->hw.switch_info->recp_list;
-	for (i = 0; i < ICE_MAX_NUM_RECIPES; i++)
-		recp[i].recp_created = false;
-}
 
 /**
  * ice_prepare_for_reset - prep for reset
@@ -1041,9 +1041,11 @@ skip:
 #ifdef HAVE_TC_SETUP_CLSFLOWER
 		ice_remove_tc_fltrs(pf, false);
 #endif /* HAVE_TC_SETUP_CLSFLOWER */
-		if (reset_type != ICE_RESET_PFR)
-			ice_clear_sw_switch_recipes(pf);
 	}
+
+	/* resets deeper than PFR free the driver-created recipes in FW */
+	if (reset_type != ICE_RESET_PFR)
+		ice_clear_sw_switch_recipes(pf);
 
 	/* clear SW filtering DB */
 	ice_vf_fdir_exit_all(pf);
@@ -1679,6 +1681,9 @@ static void ice_do_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 		clear_bit(ICE_PREPARED_FOR_RESET, pf->state);
 		clear_bit(ICE_PFR_REQ, pf->state);
 		wake_up(&pf->reset_wait_queue);
+#if defined(HAVE_NETDEV_UPPER_INFO)
+		ice_lag_reset_done(pf);
+#endif /* LAG_SUPPORT && HAVE_NETDEV_UPPER_INFO */
 		ice_reset_all_vfs(pf);
 	}
 }
@@ -1745,6 +1750,9 @@ static void ice_reset_subtask(struct ice_pf *pf)
 		clear_bit(ICE_CORER_REQ, pf->state);
 		clear_bit(ICE_GLOBR_REQ, pf->state);
 		wake_up(&pf->reset_wait_queue);
+#if defined(HAVE_NETDEV_UPPER_INFO)
+		ice_lag_reset_done(pf);
+#endif /* LAG_SUPPORT && HAVE_NETDEV_UPPER_INFO */
 		ice_reset_all_vfs(pf);
 		return;
 	}
@@ -5502,7 +5510,6 @@ static void ice_deinit_pf(struct ice_pf *pf)
 	mutex_destroy(&pf->lag_mutex);
 	mutex_destroy(&pf->adev_mutex);
 	mutex_destroy(&pf->sw_mutex);
-	mutex_destroy(&pf->tc_mutex);
 	mutex_destroy(&pf->avail_q_mutex);
 	mutex_destroy(&pf->vfs.table_lock);
 
@@ -5582,7 +5589,6 @@ static int ice_init_pf(struct ice_pf *pf)
 	ice_set_pf_caps(pf);
 
 	mutex_init(&pf->sw_mutex);
-	mutex_init(&pf->tc_mutex);
 	mutex_init(&pf->adev_mutex);
 	mutex_init(&pf->lag_mutex);
 
@@ -5682,24 +5688,29 @@ bool ice_is_wol_supported(struct ice_hw *hw)
  * mechanism the UEFI driver uses. This field is not a Shadow RAM TLV;
  * its storage location is resolved by firmware, not computed by software.
  *
- * Returns 1 if WoL is enabled, 0 if disabled or if the read fails.
+ * Returns false only if the feature is explicitly disabled. If the control
+ * queue is not alive or the read fails, the policy is unknown and WoL is
+ * treated as enabled, so that only the user's WoL setting decides.
  */
-static int ice_is_wol_enabled(struct ice_hw *hw)
+static bool ice_is_wol_enabled(struct ice_hw *hw)
 {
 	struct ice_aqc_nvm_cfg_data wol_feat = {};
 	int err;
 
+	if (!ice_check_sq_alive(hw, &hw->adminq))
+		return true;
+
 	err = ice_acquire_nvm(hw, ICE_RES_READ);
 	if (err)
-		return false;
+		return true;
 
 	err = ice_aq_read_nvm_cfg(hw, 0, ICE_WOL_FEATURE(hw->pf_id), &wol_feat,
 				  sizeof(wol_feat), NULL, NULL);
 	ice_release_nvm(hw);
 	if (err)
-		return false;
+		return true;
 
-	return le16_to_cpu(wol_feat.field_value) == ICE_WOL_FEATURE_ENABLE;
+	return le16_to_cpu(wol_feat.field_value) != ICE_WOL_FEATURE_DISABLE;
 }
 
 /**
@@ -6795,8 +6806,135 @@ err_init_pf:
 	return err;
 }
 
+/**
+ * ice_get_pending_lane - resolve the PHY lane of this PF under the next option
+ * @hw: pointer to the hw struct
+ *
+ * Mirrors ice_get_phy_lane_number(), but resolves the lane from the pending
+ * port option when one is set, i.e. the option that takes effect on the next
+ * reboot. Must be called while the control queue is still up.
+ *
+ * Return: PHY lane number, -ENXIO if this PF owns no lane, or another
+ * negative error code if the port options could not be read.
+ */
+static int ice_get_pending_lane(struct ice_hw *hw)
+{
+	struct ice_aqc_get_port_options_elem options[ICE_AQC_PORT_OPT_MAX];
+	int lport = 0;
+
+	if (hw->mac_type == ICE_MAC_GENERIC ||
+	    hw->device_id == ICE_DEV_ID_E825C_SGMII)
+		return hw->pf_id;
+
+	for (int lane = 0; lane < ICE_MAX_PORT_PER_PCI_DEV; lane++) {
+		u8 options_count = ICE_AQC_PORT_OPT_MAX;
+		bool active_valid = false, pending_valid = false;
+		u8 speed, idx, active_idx, pending_idx;
+		int err;
+
+		err = ice_aq_get_port_options(hw, options, &options_count, lane,
+					      true, &active_idx, &active_valid,
+					      &pending_idx, &pending_valid);
+		if (err)
+			return err;
+
+		if (pending_valid)
+			idx = pending_idx;
+		else if (active_valid)
+			idx = active_idx;
+		else
+			continue;
+
+		speed = options[idx].max_lane_speed;
+		/* If we don't get speed for this lane, it's unoccupied */
+		if (speed > ICE_AQC_PORT_OPT_MAX_LANE_40G)
+			continue;
+
+		if (hw->pf_id == lport)
+			return lane;
+		lport++;
+	}
+
+	return -ENXIO;
+}
+
+/**
+ * ice_is_port_gone - check whether the port behind this PF still exists
+ * @pf: board private structure
+ *
+ * A PF reset can only complete while the function and the port behind it are
+ * still there, or are going to stay there. Detect the ways they can go away,
+ * using reads that have no side effects:
+ *
+ * A function that has been removed from the bus answers every MMIO read with
+ * all ones. That value is ambiguous on its own, because PORT_VALID would read
+ * as set, so confirm it with a config space read. Config space is serviced by
+ * the upstream bridge and stays reliable once the function itself has stopped
+ * responding.
+ *
+ * A function that was left without a PHY lane when the driver loaded has no
+ * port behind it.
+ *
+ * A port configuration change that reduces the port count, for example an
+ * EPCT fan out change from 8x25G to 2x100G, is only pending until the next
+ * reboot, but the surplus functions already cannot complete a PF reset.
+ * Resolve the lane of this PF under the pending option to catch that case.
+ * Only a definite "no lane" answer counts, if the options cannot be read the
+ * PF is reset as before.
+ *
+ * PRTGEN_STATUS.PORT_VALID is checked last. It is sourced from POR, so it
+ * reports a port that went away across a power cycle.
+ *
+ * Return: true if a PF reset cannot complete, false otherwise.
+ */
+static bool ice_is_port_gone(struct ice_pf *pf)
+{
+	struct ice_hw *hw = &pf->hw;
+	u32 status;
+
+	status = rd32(hw, PRTGEN_STATUS);
+	if (status == U32_MAX)
+		return !pci_device_is_present(pf->pdev);
+
+	if (hw->lane_num < 0)
+		return true;
+
+	if (ice_get_pending_lane(hw) == -ENXIO)
+		return true;
+
+	return !(status & PRTGEN_STATUS_PORT_VALID_M);
+}
+
+/**
+ * ice_disable_intx - keep a PF that was not reset off the legacy INTx line
+ * @pf: board private structure
+ *
+ * Disabling MSI-X hands the function back to legacy INTx. A function whose
+ * port is gone and which was not reset has been seen to keep INTx asserted
+ * after that, leaving a shared legacy line that nobody handles. Mask INTx in
+ * config space, which works without the port.
+ *
+ * Done with a plain config write rather than pci_intx(), which is device
+ * managed on some kernels and would be undone when the driver detaches.
+ */
+static void ice_disable_intx(struct ice_pf *pf)
+{
+	u16 cmd;
+
+	if (pci_read_config_word(pf->pdev, PCI_COMMAND, &cmd))
+		return;
+	if (!(cmd & PCI_COMMAND_INTX_DISABLE))
+		pci_write_config_word(pf->pdev, PCI_COMMAND,
+				      cmd | PCI_COMMAND_INTX_DISABLE);
+}
+
 static void ice_deinit_dev(struct ice_pf *pf)
 {
+	/* Decide before ice_deinit_hw() shuts down the control queue, the
+	 * pending port option can only be read through it.
+	 */
+	bool port_gone = ice_is_port_gone(pf);
+
 	ice_free_irq_msix_misc(pf);
 	if (pf->ll_ts_irq.index >= 0)
 		ice_free_irq_msix_ll_ts(pf);
@@ -6805,10 +6943,23 @@ static void ice_deinit_dev(struct ice_pf *pf)
 	ice_deinit_hw(&pf->hw);
 	ice_free_seg(&pf->hw);
 
-	/* Service task is already stopped, so call reset directly. */
-	ice_reset(&pf->hw, ICE_RESET_PFR);
-	pci_wait_for_pending_transaction(pf->pdev);
+	/* A PF reset cannot complete once the function or the port behind it
+	 * is gone, so ice_pf_reset() only polls until it times out. That costs
+	 * seconds per function, which is painful when several ports disappear
+	 * at once, for example on a port configuration change. A device whose
+	 * port is still there is reset as before, so the function is always
+	 * left quiesced on the unload, reboot and power off paths.
+	 */
+	if (port_gone) {
+		dev_dbg(ice_pf_to_dev(pf), "port is gone, skipping PF reset\n");
+	} else {
+		/* Service task is already stopped, so call reset directly. */
+		ice_reset(&pf->hw, ICE_RESET_PFR);
+		pci_wait_for_pending_transaction(pf->pdev);
+	}
 	ice_clear_interrupt_scheme(pf);
+	if (port_gone)
+		ice_disable_intx(pf);
 }
 
 static int ice_init_features(struct ice_pf *pf)
@@ -6907,8 +7058,8 @@ static void ice_deinit_features(struct ice_pf *pf)
 	ice_deinit_lag(pf);
 #endif /* HAVE_NETDEV_UPPER_INFO */
 
-	if (test_bit(ICE_FLAG_FD_ENA, pf->flags))
-		ice_deinit_acl(pf);
+	/* FD_ENA may have been cleared by ethtool, the table is still there */
+	ice_deinit_acl(pf);
 	ice_deinit_fdir(pf);
 
 	if (ice_is_feature_supported(pf, ICE_F_GNSS))
@@ -7174,6 +7325,19 @@ static void ice_deinit_devlink(struct ice_pf *pf)
 	ice_devlink_unregister_params(pf);
 }
 
+/**
+ * ice_disable_ptm - drop the PTM reference taken in ice_init()
+ * @pf: board private structure
+ */
+static void ice_disable_ptm(struct ice_pf *pf)
+{
+#if IS_ENABLED(CONFIG_PCIE_PTM)
+	/* Endpoint PTM is only ever enabled by us, never by the PCI core */
+	if (pf->hw.mac_type == ICE_MAC_E830 && pcie_ptm_enabled(pf->pdev))
+		pci_disable_ptm(pf->pdev);
+#endif /* !SWITCH_MODE && CONFIG_PCIE_PTM */
+}
+
 static int ice_init(struct ice_pf *pf)
 {
 	struct device *dev = ice_pf_to_dev(pf);
@@ -7183,14 +7347,14 @@ static int ice_init(struct ice_pf *pf)
 	if (err)
 		return err;
 
-#ifdef HAVE_STRUCT_PCI_DEV_PTM_ENABLED
+#if IS_ENABLED(CONFIG_PCIE_PTM)
 	if (pf->hw.mac_type == ICE_MAC_E830) {
-		err = pci_enable_ptm(pf->pdev, NULL);
+		err = pci_enable_ptm(pf->pdev);
 		if (err)
 			dev_dbg(dev, "PCIe PTM not supported by PCIe bus/controller\n");
 	}
 
-#endif /* HAVE_STRUCT_PCI_DEV_PTM_ENABLED */
+#endif /* CONFIG_PCIE_PTM */
 
 	ice_debugfs_pf_init(pf);
 
@@ -7240,6 +7404,7 @@ err_init_link:
 err_init_pf_sw:
 	ice_dealloc_vsis(pf);
 err_alloc_vsis:
+	ice_disable_ptm(pf);
 	ice_deinit_dev(pf);
 	return err;
 }
@@ -7254,6 +7419,7 @@ static void ice_deinit(struct ice_pf *pf)
 
 	ice_deinit_pf_sw(pf);
 	ice_dealloc_vsis(pf);
+	ice_disable_ptm(pf);
 	ice_deinit_dev(pf);
 }
 
@@ -7515,12 +7681,14 @@ err_dma:
 /**
  * ice_set_wake - enable or disable Wake on LAN
  * @pf: pointer to the PF struct
+ * @wol_nvm_ena: NVM WoL Feature Config state, read while the control queue
+ *               was still alive
  *
  * Simple helper for WoL control
  */
-static void ice_set_wake(struct ice_pf *pf)
+static void ice_set_wake(struct ice_pf *pf, bool wol_nvm_ena)
 {
-	bool wol = pf->wol_ena && ice_is_wol_enabled(&pf->hw) > 0;
+	bool wol = pf->wol_ena && wol_nvm_ena;
 	struct ice_hw *hw = &pf->hw;
 
 	/* clear wake state, otherwise new wake events won't fire */
@@ -7580,10 +7748,16 @@ static void ice_setup_mc_magic_wake(struct ice_pf *pf)
 static void ice_remove(struct pci_dev *pdev)
 {
 	struct ice_pf *pf = pci_get_drvdata(pdev);
+	bool wol_nvm_ena;
 	int i;
 
 	if (!pf)
 		return;
+
+	/* Read before anything below signals a shutdown is underway or
+	 * tears down communication with the device.
+	 */
+	wol_nvm_ena = ice_is_wol_enabled(&pf->hw);
 
 	set_bit(ICE_SHUTTING_DOWN, pf->state);
 	/* ICE_PREPPED_RECOVERY_MODE is set when the up and running
@@ -7624,7 +7798,7 @@ static void ice_remove(struct pci_dev *pdev)
 	devl_unlock(priv_to_devlink(pf));
 	ice_deinit(pf);
 
-	ice_set_wake(pf);
+	ice_set_wake(pf, wol_nvm_ena);
 	ice_unmap_all_hw_addr(pf);
 #ifdef HAVE_PCI_ENABLE_PCIE_ERROR_REPORTING
 	pci_disable_pcie_error_reporting(pdev);
@@ -7741,6 +7915,7 @@ static int __maybe_unused ice_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct ice_pf *pf;
+	bool wol_nvm_ena;
 	int disabled, v;
 
 	pf = pci_get_drvdata(pdev);
@@ -7749,6 +7924,11 @@ static int __maybe_unused ice_suspend(struct device *dev)
 		dev_err(dev, "Device is not ready, no need to suspend it\n");
 		return -EBUSY;
 	}
+
+	/* Read before anything below signals a shutdown is underway or
+	 * tears down communication with the device.
+	 */
+	wol_nvm_ena = ice_is_wol_enabled(&pf->hw);
 
 	/* Stop watchdog tasks until resume completion.
 	 * Even though it is most likely that the service task is
@@ -7779,7 +7959,7 @@ static int __maybe_unused ice_suspend(struct device *dev)
 
 	ice_prepare_for_shutdown(pf);
 
-	ice_set_wake(pf);
+	ice_set_wake(pf, wol_nvm_ena);
 
 	/* Free vectors, clear the interrupt scheme and release IRQs
 	 * for proper hibernation, especially with large number of CPUs.
@@ -8011,6 +8191,9 @@ static void ice_pci_err_reset_prepare(struct pci_dev *pdev)
 	struct ice_pf *pf = pci_get_drvdata(pdev);
 
 	if (!test_bit(ICE_SUSPENDED, pf->state)) {
+#if defined(HAVE_NETDEV_UPPER_INFO)
+		ice_lag_prepare_reset(pf);
+#endif /* LAG_SUPPORT && HAVE_NETDEV_UPPER_INFO */
 		ice_service_task_stop(pf);
 
 		if (!test_bit(ICE_PREPARED_FOR_RESET, pf->state)) {
@@ -8026,6 +8209,27 @@ static void ice_pci_err_reset_prepare(struct pci_dev *pdev)
  */
 static void ice_pci_err_reset_done(struct pci_dev *pdev)
 {
+#ifdef HAVE_NETDEV_UPPER_INFO
+	struct ice_pf *pf = pci_get_drvdata(pdev);
+
+	/* The function was reset already, and the PFR ice_pci_err_resume()
+	 * requests for a bonded PF would be promoted to a CORER.
+	 */
+	if (pf && !test_bit(ICE_SUSPENDED, pf->state) && pf->lag &&
+	    pf->lag->bonded) {
+		ice_restore_all_vfs_msi_state(pdev);
+		ice_rebuild(pf, ICE_RESET_PFR);
+		clear_bit(ICE_PREPARED_FOR_RESET, pf->state);
+		clear_bit(ICE_PFR_REQ, pf->state);
+		wake_up(&pf->reset_wait_queue);
+		ice_lag_reset_done(pf);
+		ice_reset_all_vfs(pf);
+		ice_service_task_restart(pf);
+		mod_timer(&pf->serv_tmr,
+			  round_jiffies(jiffies + pf->serv_tmr_period));
+		return;
+	}
+#endif /* HAVE_NETDEV_UPPER_INFO */
 	ice_pci_err_resume(pdev);
 }
 #endif /* HAVE_PCI_ERROR_HANDLER_RESET_PREPARE || HAVE_PCI_ERROR_HANDLER_RESET_NOTIFY || HAVE_RHEL7_PCI_RESET_NOTIFY */
@@ -10360,7 +10564,11 @@ static void ice_update_pf_netdev_link(struct ice_pf *pf)
 		struct ice_vsi *vsi = pf->vsi[i];
 
 		if (!vsi || vsi->type != ICE_VSI_PF)
-			return;
+			continue;
+
+		/* a VSI that failed to open has no Tx rings to wake */
+		if (!vsi->netdev || test_bit(ICE_VSI_DOWN, vsi->state))
+			continue;
 
 		ice_get_link_status(pf->vsi[i]->port_info, &link_up);
 		if (link_up) {
@@ -10434,6 +10642,11 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	struct ice_vsi *vsi;
 	bool dvm;
 	int err;
+
+	/* The reset may have cleared the port statistics registers. Take a
+	 * new baseline so the drop is not accounted as a counter roll-over.
+	 */
+	pf->stat_prev_loaded = false;
 
 	if (test_bit(ICE_DOWN, pf->state))
 		goto clear_recovery;
@@ -10634,8 +10847,9 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	ice_health_clear(pf);
 	set_bit(ICE_FLAG_PLUG_AUX_DEV, pf->flags);
 #ifdef HAVE_NETDEV_UPPER_INFO
-	if (ice_is_feature_supported(pf, ICE_F_SRIOV_LAG))
-		ice_lag_rebuild(pf);
+	if (pf->lag && reset_type != ICE_RESET_PFR)
+		ice_lag_rebuild_recipes(pf);
+	ice_lag_rebuild(pf);
 #endif /* HAVE_NETDEV_UPPER_INFO */
 	/* Restore timestamp mode settings after VSI rebuild */
 	ice_ptp_restore_timestamp_mode(pf);
@@ -12713,12 +12927,10 @@ ice_setup_tc(struct net_device *netdev, u32 __always_unused handle,
 	switch (type) {
 	case TC_SETUP_QDISC_MQPRIO:
 		/* setup traffic classifier for receive side */
-		mutex_lock(&pf->tc_mutex);
 		if (ice_is_dcb_active(pf)) {
 			if (pf->dcbx_cap & DCB_CAP_DCBX_LLD_MANAGED) {
 				netdev_err(netdev,
 					   "TC_SETUP_QDISC_MQPRIO not supported when DCB is active, managed by FW LLDP agent\n");
-				mutex_unlock(&pf->tc_mutex);
 				return -EOPNOTSUPP;
 			} else if (pf->dcbx_cap & DCB_CAP_DCBX_HOST) {
 				/* if SW LLDP is running and if numtc is more
@@ -12734,7 +12946,6 @@ ice_setup_tc(struct net_device *netdev, u32 __always_unused handle,
 					netdev_err(netdev,
 						   "TC_SETUP_QDISC_MQPRIO not supported when DCB is active, managed by SW LLDP agent, num_tc %u\n",
 						   np->vsi->tc_cfg.numtc);
-					mutex_unlock(&pf->tc_mutex);
 					return -EOPNOTSUPP;
 				}
 			}
@@ -12742,22 +12953,18 @@ ice_setup_tc(struct net_device *netdev, u32 __always_unused handle,
 #ifdef HAVE_NDO_DFWD_OPS
 		if (ice_is_offloaded_macvlan_ena(pf)) {
 			netdev_err(netdev, "TC_SETUP_QDISC_MQPRIO not supported when MACVLAN offloade support is ON. Turn off MACVLAN offload support thru ethtool and try again\n");
-			mutex_unlock(&pf->tc_mutex);
 			return -EOPNOTSUPP;
 		}
 #endif /* HAVE_NDO_DFWD_OPS */
 		if (ice_is_dcf_enabled(pf)) {
 			netdev_err(netdev, "TC_SETUP_QDISC_MQPRIO not supported when Device Control Functionality is enabled.\n");
-			mutex_unlock(&pf->tc_mutex);
 			return -EOPNOTSUPP;
 		}
 		if (ice_is_eswitch_mode_switchdev(pf)) {
 			netdev_err(netdev, "TC MQPRIO offload not supported, switchdev is enabled\n");
-			mutex_unlock(&pf->tc_mutex);
 			return -EOPNOTSUPP;
 		}
 		err = ice_setup_tc_qdisc(netdev, type_data);
-		mutex_unlock(&pf->tc_mutex);
 		return err;
 	case TC_SETUP_BLOCK:
 		return flow_block_cb_setup_simple(type_data,
@@ -13217,6 +13424,20 @@ ice_features_check(struct sk_buff *skb,
 	 */
 	if (gso && (skb_shinfo(skb)->gso_size < ICE_TXD_CTX_MIN_MSS))
 		features &= ~NETIF_F_GSO_MASK;
+
+	/* ice_tso() decides whether to parse the inner headers purely from
+	 * gso_type. If the stack marked the frame as encapsulated but left
+	 * every tunnel bit clear the two disagree, and ice_tso() would take
+	 * the outer L4 header for the segmentation header, derive a bogus
+	 * header length from it and build a TSO context descriptor that does
+	 * not describe the buffer. HW declines such a descriptor and stops
+	 * the queue. Refusing the offloads hands the frame back to the stack,
+	 * which cannot segment it either and drops it, costing one frame
+	 * instead of stalling the queue.
+	 */
+	if (gso && skb->encapsulation &&
+	    !(skb_shinfo(skb)->gso_type & ICE_TXD_GSO_TUNNEL_MASK))
+		goto out_rm_features;
 
 	len = skb_network_offset(skb);
 	if (len > ICE_TXD_MACLEN_MAX || len & 0x1)

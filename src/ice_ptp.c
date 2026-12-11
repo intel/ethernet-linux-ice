@@ -3096,13 +3096,12 @@ static void ice_ptp_reset_cached_phctime(struct ice_pf *pf)
 /**
  * ice_ptp_write_init - Set PHC time to provided value
  * @pf: Board private structure
- * @ts: timespec structure that holds the new time value
+ * @ns: the new time value in nanoseconds
  *
  * Set the PHC time to the specified time provided in the timespec.
  */
-static int ice_ptp_write_init(struct ice_pf *pf, struct timespec64 *ts)
+static int ice_ptp_write_init(struct ice_pf *pf, u64 ns)
 {
-	u64 ns = timespec64_to_ns(ts);
 	struct ice_hw *hw = &pf->hw;
 	u64 val;
 
@@ -3406,11 +3405,19 @@ static int ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 
 		queue_delayed_work(system_unbound_wq, &ptp_port->ov_work, 0);
 		break;
-	case ICE_MAC_GENERIC_3K_E825:
+	case ICE_MAC_GENERIC_3K_E825: {
+		int offset_err;
+
 		err = ice_start_phy_timer_eth56g(hw, port);
+		/* The start above soft resets the free running port timer, so
+		 * its distance to the PHC has to be recaptured even when the
+		 * start failed partway through.
+		 */
+		offset_err = ice_ptp_update_phy_offset(pf);
 		if (!err)
-			err = ice_ptp_update_phy_offset(pf);
+			err = offset_err;
 		break;
+	}
 	default:
 		err = -ENODEV;
 	}
@@ -4139,7 +4146,6 @@ int ice_ptp_update_incval(struct ice_pf *pf,
 {
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	struct timespec64 ts;
 	int err;
 
 	if (pf->ptp.state != ICE_PTP_READY) {
@@ -4159,8 +4165,7 @@ int ice_ptp_update_incval(struct ice_pf *pf,
 		goto err_unlock;
 	}
 
-	ts = ktime_to_timespec64(ktime_get_real());
-	err = ice_ptp_write_init(pf, &ts);
+	err = ice_ptp_write_init(pf, ktime_get_clocktai_ns());
 	if (err) {
 		ice_dev_err_errno(dev, err,
 				  "PTP failed to program time registers");
@@ -4338,9 +4343,13 @@ static int
 ice_ptp_settime64(struct ptp_clock_info *info, const struct timespec64 *ts)
 {
 	struct ice_pf *pf = ptp_info_to_pf(info);
-	struct timespec64 ts64 = *ts;
 	struct ice_hw *hw = &pf->hw;
+	ktime_t start;
+	s64 latency;
 	int err;
+
+	/* @ts is meant to land in the clock as of now, so measure from here */
+	start = ktime_get_raw();
 
 	/* For Vernier mode on E82X, we need to recalibrate after new settime.
 	 * Start with marking timestamps as invalid.
@@ -4359,7 +4368,15 @@ ice_ptp_settime64(struct ptp_clock_info *info, const struct timespec64 *ts)
 	/* Disable periodic outputs */
 	ice_ptp_disable_all_perout(pf);
 
-	err = ice_ptp_write_init(pf, &ts64);
+	err = ice_ptp_write_init(pf, timespec64_to_ns(ts));
+	if (!err) {
+		/* The clock now trails @ts by the time spent programming it */
+		latency = ktime_to_ns(ktime_sub(ktime_get_raw(), start));
+		if (latency > 0 && latency <= S32_MAX &&
+		    ice_ptp_write_adj(pf, latency))
+			dev_warn(ice_pf_to_dev(pf), "Failed to compensate settime latency of %lld ns\n",
+				 latency);
+	}
 
 	/* Reenable periodic outputs */
 	ice_ptp_enable_all_perout(pf);
@@ -5343,13 +5360,23 @@ static void ice_port_perform_phy_soft_reset(struct ice_pf *pf, u8 port_num,
 	if (ptp_port && ptp_port->link_up) {
 		mutex_lock(&ptp_port->ps_lock);
 		err = ice_start_phy_timer_eth56g(hw, port_num);
-		mutex_unlock(&ptp_port->ps_lock);
-
 		if (err) {
 			dev_warn(dev, "Failed to restart PHY port %d, err %d. Continuing anyway\n",
 				 port_num, err);
 			err_count++;
 		}
+
+		/* The soft reset restarted the free running port timer, so its
+		 * distance to the PHC must be recaptured. Skipping this leaves
+		 * every extended timestamp skewed by the old offset.
+		 */
+		err = ice_ptp_update_phy_offset(ptp_port_to_pf(ptp_port));
+		if (err) {
+			dev_warn(dev, "Failed to recapture PHY offset for port %d, err %d. Continuing anyway\n",
+				 port_num, err);
+			err_count++;
+		}
+		mutex_unlock(&ptp_port->ps_lock);
 	}
 
 	/* 5. Re-enable PHY interrupts */
@@ -5946,7 +5973,7 @@ void ice_ptp_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 	wr32(hw, GLTSYN_ENA(src_tmr), (u32)~GLTSYN_ENA_TSYN_ENA_M);
 
 	/* Acquire PHC and system timer to restore after reset */
-	ptp->reset_time = ktime_get_real_ns();
+	ptp->reset_time = ktime_get_clocktai_ns();
 }
 
 /**
@@ -5961,8 +5988,7 @@ static int ice_ptp_rebuild_owner(struct ice_pf *pf)
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_ptp *ptp = &pf->ptp;
 	struct ice_hw *hw = &pf->hw;
-	struct timespec64 ts;
-	u64 time_diff;
+	u64 time_diff, ns;
 	int err;
 
 	err = ice_ptp_init_phc(hw);
@@ -5999,13 +6025,13 @@ static int ice_ptp_rebuild_owner(struct ice_pf *pf)
 	 * starting the clock.
 	 */
 	if (ptp->cached_phc_time) {
-		time_diff = ktime_get_real_ns() - ptp->reset_time;
-		ts = ns_to_timespec64(ptp->cached_phc_time + time_diff);
+		time_diff = ktime_get_clocktai_ns() - ptp->reset_time;
+		ns = ptp->cached_phc_time + time_diff;
 	} else {
-		ts = ktime_to_timespec64(ktime_get_real());
+		ns = ktime_get_clocktai_ns();
 	}
 
-	err = ice_ptp_write_init(pf, &ts);
+	err = ice_ptp_write_init(pf, ns);
 	if (err) {
 		ice_dev_err_errno(dev, err, "Failed to write PHC initial time");
 		ice_ptp_unlock(hw);
@@ -6202,7 +6228,6 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_ptp *ptp = &pf->ptp;
 	struct ice_hw *hw = &pf->hw;
-	struct timespec64 ts;
 	int err, itr = 1;
 
 	hw->ptp.src_tmr_mode = ICE_SRC_TMR_MODE_NANOSECONDS;
@@ -6238,9 +6263,8 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 		goto err_exit;
 	}
 
-	ts = ktime_to_timespec64(ktime_get_real());
 	/* Write the initial Time value to PHY and LAN */
-	err = ice_ptp_write_init(pf, &ts);
+	err = ice_ptp_write_init(pf, ktime_get_clocktai_ns());
 	if (err) {
 		ice_dev_err_errno(dev, err, "Failed to write PHC initial time");
 		ice_ptp_unlock(hw);

@@ -19,31 +19,60 @@ static struct cdev_info_id ice_cdev_ids[] = ASSIGN_IIDC_INFO;
 
 /**
  * ice_get_auxiliary_drv - retrieve iidc_auxiliary_drv struct
- * @cdev_info: pointer to iidc_core_dev_info struct
+ * @adev: pointer to a pinned auxiliary_device (via get_device())
  *
- * This function has to be called with a device_lock on the
- * cdev_info->adev.dev to avoid race conditions for auxiliary
- * driver unload, and the mutex pf->adev_mutex locked to avoid
- * plug/unplug race conditions..
+ * Has to be called with a device_lock on adev->dev held, to avoid race
+ * conditions for auxiliary driver unload. The caller is responsible for making
+ * sure adev stays valid (via get_device()) for as long as it is used, since it
+ * may no longer be reachable from cdev_info->adev by the time this is called.
+ *
+ * Return: pointer to auxiliary device driver structure
  */
-struct iidc_auxiliary_drv
-*ice_get_auxiliary_drv(struct iidc_core_dev_info *cdev_info)
+struct iidc_auxiliary_drv *ice_get_auxiliary_drv(struct auxiliary_device *adev)
 {
-	struct auxiliary_device *adev;
-	struct ice_pf *pf;
+	device_lock_assert(&adev->dev);
 
-	if (!cdev_info)
-		return NULL;
-	pf = pci_get_drvdata(cdev_info->pdev);
-
-	lockdep_assert_held(&pf->adev_mutex);
-
-	adev = cdev_info->adev;
 	if (!adev || !adev->dev.driver)
 		return NULL;
 
 	return container_of(adev->dev.driver, struct iidc_auxiliary_drv,
 			    adrv.driver);
+}
+
+/**
+ * ice_get_adev - get a reference-counted pointer to cdev_info's aux device
+ * @cdev_info: cdev_info struct whose adev to snapshot and pin
+ *
+ * pf->adev_mutex only protects the cdev_info->adev pointer itself; pin a
+ * reference so the returned adev stays valid after the mutex is dropped, and
+ * never call into the aux driver (via device_lock) while the mutex is held,
+ * to avoid deadlocking against auxiliary_device_add()/_delete() calling back
+ * into ice while holding device_lock. The caller must call
+ * ice_put_adev() once done with the returned pointer.
+ *
+ * Return: pinned auxiliary_device pointer, or NULL if none is attached.
+ */
+struct auxiliary_device *ice_get_adev(struct iidc_core_dev_info *cdev_info)
+{
+	struct ice_pf *pf = pci_get_drvdata(cdev_info->pdev);
+	struct auxiliary_device *adev;
+
+	mutex_lock(&pf->adev_mutex);
+	adev = cdev_info->adev;
+	if (adev)
+		get_device(&adev->dev);
+	mutex_unlock(&pf->adev_mutex);
+
+	return adev;
+}
+
+/**
+ * ice_put_adev - release an aux device reference taken by ice_get_adev()
+ * @adev: pinned auxiliary_device pointer returned by ice_get_adev()
+ */
+void ice_put_adev(struct auxiliary_device *adev)
+{
+	put_device(&adev->dev);
 }
 
 /**
@@ -54,7 +83,7 @@ struct iidc_auxiliary_drv
  */
 int
 ice_for_each_aux(struct ice_pf *pf, void *data,
-		 int (*fn)(struct iidc_core_dev_info *, void *, bool))
+		 int (*fn)(struct iidc_core_dev_info *, void *))
 {
 	unsigned int i;
 
@@ -66,7 +95,7 @@ ice_for_each_aux(struct ice_pf *pf, void *data,
 
 		cdev_info = pf->cdev_infos[i];
 		if (cdev_info) {
-			int ret = fn(cdev_info, data, false);
+			int ret = fn(cdev_info, data);
 			if (ret)
 				return ret;
 		}
@@ -79,14 +108,13 @@ ice_for_each_aux(struct ice_pf *pf, void *data,
  * ice_send_event_to_aux - send event to a specific aux driver
  * @cdev_info: pointer to iidc_core_dev_info struct for this aux
  * @data: opaque pointer used to pass event struct
- * @locked: is the aux dev lock held in this call chain
  */
-int
-ice_send_event_to_aux(struct iidc_core_dev_info *cdev_info, void *data,
-		      bool locked)
+static int
+ice_send_event_to_aux(struct iidc_core_dev_info *cdev_info, void *data)
 {
 	struct iidc_event *event = data;
 	struct iidc_auxiliary_drv *iadrv;
+	struct auxiliary_device *adev;
 	struct ice_pf *pf;
 
 	if (WARN_ON_ONCE(!in_task()))
@@ -99,37 +127,42 @@ ice_send_event_to_aux(struct iidc_core_dev_info *cdev_info, void *data,
 	if (!pf)
 		return -EINVAL;
 
-	if (test_bit(ICE_SET_CHANNELS, pf->state))
+	if (test_bit(ICE_SET_CHANNELS, pf->state) || !event)
 		return 0;
 
-	/* In some paths, aux dev lock is already taken, however we can't take
-	 * adev_mutex while holding it since it can lead to a deadlock. Unlock
-	 * it, take both locks in correct order, then re-lock at the end, so
-	 * that the caller can unlock as expected.
-	 */
-	if (locked)
-		device_unlock(&cdev_info->adev->dev);
-
-	mutex_lock(&pf->adev_mutex);
-
-	if (!cdev_info->adev || !event) {
-		/* aux dev got destroyed - no need to re-lock it */
-		mutex_unlock(&pf->adev_mutex);
+	adev = ice_get_adev(cdev_info);
+	if (!adev)
 		return 0;
-	}
 
-	device_lock(&cdev_info->adev->dev);
-	iadrv = ice_get_auxiliary_drv(cdev_info);
+	device_lock(&adev->dev);
+	iadrv = ice_get_auxiliary_drv(adev);
 	if (iadrv && iadrv->event_handler)
 		iadrv->event_handler(cdev_info, event);
-	device_unlock(&cdev_info->adev->dev);
-	mutex_unlock(&pf->adev_mutex);
-
-	/* Re-lock if needed to retain lock state */
-	if (locked)
-		device_lock(&cdev_info->adev->dev);
+	device_unlock(&adev->dev);
+	ice_put_adev(adev);
 
 	return 0;
+}
+
+/**
+ * ice_send_event_to_aux_no_lock - send event to aux dev without taking dev_lock
+ * @cdev: pointer to iidc_core_dev_info struct
+ * @adev: pointer to a pinned auxiliary_device, with device_lock held
+ * @data: opaque pointer used to pass event struct
+ *
+ * The caller must pass in the same adev it already validated and locked;
+ * cdev->adev must not be re-read here, since it may have already changed
+ * by the time this is called.
+ */
+void ice_send_event_to_aux_no_lock(struct iidc_core_dev_info *cdev,
+				   struct auxiliary_device *adev, void *data)
+{
+	struct iidc_event *event = data;
+	struct iidc_auxiliary_drv *iadrv;
+
+	iadrv = ice_get_auxiliary_drv(adev);
+	if (iadrv && iadrv->event_handler)
+		iadrv->event_handler(cdev, event);
 }
 
 /**
@@ -163,8 +196,7 @@ void ice_send_event_to_auxs(struct ice_pf *pf, struct iidc_event *event)
  * functions.
  */
 int ice_unroll_cdev_info(struct iidc_core_dev_info *cdev_info,
-			 void __always_unused *data,
-			 bool __always_unused locked)
+			 void __always_unused *data)
 {
 	kfree(cdev_info);
 	return 0;
@@ -340,18 +372,33 @@ ice_alloc_rdma_multi_qsets(struct iidc_core_dev_info *cdev_info,
 	for (i = 0; i < qset->num; i++) {
 		qset->teid[i] = qset_teid[i];
 		qset->qset_port[i] = IIDC_RDMA_PRIMARY_PORT;
+		qset->rdma_port[i] = IIDC_RDMA_INVALID_PORT;
 	}
 
 #ifdef HAVE_NETDEV_UPPER_INFO
 	lag = pf->lag;
 	if (lag && lag->bonded && cdev_info->bond_aa) {
+		struct iidc_rdma_multi_qset_params *placed;
+
 		mutex_lock(&pf->lag_mutex);
 		lag->rdma_qsets[qset->tc] = *qset;
 		/* ice_lag_rdma_aa_failover has the logic that will determine if
 		 * some, all or none of the qsets need to move to secondary port
 		 */
-		ice_lag_rdma_aa_failover(lag, cdev_info,
-					 IIDC_RDMA_SECONDARY_PORT, true);
+		ice_lag_rdma_aa_failover(lag, pf, cdev_info,
+					 IIDC_RDMA_SECONDARY_PORT, false);
+
+		/* the aux driver places its sched nodes on the same ports */
+		placed = &lag->rdma_qsets[qset->tc];
+		for (i = 0; i < qset->num; i++) {
+			qset->qset_port[i] = placed->qset_port[i];
+			if (placed->qset_port[i] == IIDC_RDMA_SECONDARY_PORT)
+				qset->rdma_port[i] =
+					cdev_info->rdma_ports[ICE_LAGS_IDX];
+			else
+				qset->rdma_port[i] =
+					cdev_info->rdma_ports[ICE_LAGP_IDX];
+		}
 		mutex_unlock(&pf->lag_mutex);
 	}
 #endif /* HAVE_NETDEV_UPPER_INFO */
@@ -767,7 +814,7 @@ void ice_send_vf_reset_to_aux(struct iidc_core_dev_info *cdev_info, u16 vf_id)
 		return;
 	set_bit(IIDC_EVENT_VF_RESET, event->type);
 	event->info.vf_id = (u32)vf_id;
-	ice_send_event_to_aux(cdev_info, event, false);
+	ice_send_event_to_aux(cdev_info, event);
 	kfree(event);
 }
 
@@ -884,8 +931,9 @@ int ice_plug_aux_dev(struct iidc_core_dev_info *cdev_info, const char *name)
 #ifdef HAVE_DEVLINK_RATE_NODE_CREATE
 	dev = &pf->pdev->dev;
 #endif /* HAVE_DEVLINK_RATE_NODE_CREATE */
-	if (cdev_info->adev)
-		return 0;
+	scoped_guard(mutex, &pf->adev_mutex)
+		if (cdev_info->adev)
+			return 0;
 
 	/* if this PF does not support a technology that requires auxiliary
 	 * devices, then exit gracefully
@@ -912,10 +960,7 @@ int ice_plug_aux_dev(struct iidc_core_dev_info *cdev_info, const char *name)
 		return -ENOMEM;
 
 	adev = &iadev->adev;
-	mutex_lock(&pf->adev_mutex);
-	cdev_info->adev = adev;
 	iadev->cdev_info = cdev_info;
-	mutex_unlock(&pf->adev_mutex);
 
 	cdev_info->msix_entries = ice_alloc_aux_vectors(pf,
 							cdev_info->msix_count);
@@ -928,14 +973,28 @@ int ice_plug_aux_dev(struct iidc_core_dev_info *cdev_info, const char *name)
 	ret = auxiliary_device_init(adev);
 	if (ret) {
 		kfree(iadev);
-		return ret;
+		goto free_vectors;
 	}
 
+	mutex_lock(&pf->adev_mutex);
+	cdev_info->adev = adev;
+	mutex_unlock(&pf->adev_mutex);
+
 	ret = auxiliary_device_add(adev);
-	if (ret) {
-		auxiliary_device_uninit(adev);
-		return ret;
-	}
+	if (ret)
+		goto zero_adev;
+
+	return 0;
+
+zero_adev:
+	mutex_lock(&pf->adev_mutex);
+	cdev_info->adev = NULL;
+	mutex_unlock(&pf->adev_mutex);
+	auxiliary_device_uninit(adev);
+free_vectors:
+	ice_free_aux_vectors(pf, cdev_info->msix_entries,
+			     cdev_info->msix_count);
+	cdev_info->msix_entries = NULL;
 
 	return ret;
 }
@@ -945,6 +1004,7 @@ int ice_plug_aux_dev(struct iidc_core_dev_info *cdev_info, const char *name)
  */
 void ice_unplug_aux_dev(struct iidc_core_dev_info *cdev_info)
 {
+	struct auxiliary_device *adev;
 	struct ice_pf *pf;
 
 	if (!cdev_info)
@@ -952,20 +1012,52 @@ void ice_unplug_aux_dev(struct iidc_core_dev_info *cdev_info)
 
 	pf = pci_get_drvdata(cdev_info->pdev);
 
-	/* if this aux dev has already been unplugged move on */
+	/* pf->adev_mutex only protects the cdev_info->adev pointer; the
+	 * actual delete/uninit calls run without it held, since they can
+	 * synchronously invoke the aux driver's remove() (under
+	 * device_lock), which may call back into ice and try to take this
+	 * same mutex again.
+	 */
 	mutex_lock(&pf->adev_mutex);
-	if (!cdev_info->adev) {
-		mutex_unlock(&pf->adev_mutex);
-		return;
-	}
-
-	auxiliary_device_delete(cdev_info->adev);
-	auxiliary_device_uninit(cdev_info->adev);
+	adev = cdev_info->adev;
 	cdev_info->adev = NULL;
+	mutex_unlock(&pf->adev_mutex);
+	if (!adev)
+		return;
+
+	auxiliary_device_delete(adev);
+	auxiliary_device_uninit(adev);
 
 	ice_free_aux_vectors(pf, cdev_info->msix_entries,
 			     cdev_info->msix_count);
-	mutex_unlock(&pf->adev_mutex);
+	cdev_info->msix_entries = NULL;
+}
+
+/**
+ * ice_rdma_aux_name - aux dev name to use for the RDMA cdev_info
+ * @cdev_info: RDMA cdev_info struct
+ *
+ * Return: auxiliary device name
+ */
+const char *ice_rdma_aux_name(const struct iidc_core_dev_info *cdev_info)
+{
+	return cdev_info->rdma_protocol == IIDC_RDMA_PROTOCOL_IWARP ?
+		IIDC_RDMA_IWARP_NAME : IIDC_RDMA_ROCE_NAME;
+}
+
+/**
+ * ice_cdev_aux_name - determine the aux dev name to use for a cdev_info
+ * @cdev_info: cdev_info to name
+ * @i: index of cdev_info in ice_cdev_ids[] or pf->cdev_infos[]
+ *
+ * Return: auxiliary device name
+ */
+static const char *
+ice_cdev_aux_name(const struct iidc_core_dev_info *cdev_info, unsigned int i)
+{
+	if (cdev_info->cdev_info_id == IIDC_RDMA_ID)
+		return ice_rdma_aux_name(cdev_info);
+	return ice_cdev_ids[i].name;
 }
 
 /* ice_plug_aux_devs - allocate and register aux dev for cdev_info
@@ -980,22 +1072,11 @@ int ice_plug_aux_devs(struct ice_pf *pf)
 		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(ice_cdev_ids); i++) {
-		const char *name;
-
 		if (!pf->cdev_infos[i])
 			continue;
 
-		if (pf->cdev_infos[i]->cdev_info_id == IIDC_RDMA_ID) {
-			if (pf->cdev_infos[i]->rdma_protocol ==
-			    IIDC_RDMA_PROTOCOL_IWARP)
-				name = IIDC_RDMA_IWARP_NAME;
-			else
-				name = IIDC_RDMA_ROCE_NAME;
-		} else {
-			name = ice_cdev_ids[i].name;
-		}
-
-		ret = ice_plug_aux_dev(pf->cdev_infos[i], name);
+		ret = ice_plug_aux_dev(pf->cdev_infos[i],
+				       ice_cdev_aux_name(pf->cdev_infos[i], i));
 		if (ret)
 			return ret;
 	}
@@ -1149,25 +1230,23 @@ int ice_init_aux_devices(struct ice_pf *pf)
  */
 bool ice_is_rdma_aux_loaded(struct ice_pf *pf)
 {
-	struct iidc_core_dev_info *rcdi;
 	struct iidc_auxiliary_drv *iadrv;
+	struct iidc_core_dev_info *rcdi;
+	struct auxiliary_device *adev;
 	bool loaded = false;
 
 	rcdi = ICE_FIND_CDEV_INFO(pf, IIDC_RDMA_ID);
 	if (!rcdi)
 		return false;
 
-	mutex_lock(&pf->adev_mutex);
-	if (!rcdi->adev)
-		goto err;
-
-	device_lock(&rcdi->adev->dev);
-	iadrv = ice_get_auxiliary_drv(rcdi);
-	loaded = iadrv ? true : false;
-	device_unlock(&rcdi->adev->dev);
-
-err:
-	mutex_unlock(&pf->adev_mutex);
+	adev = ice_get_adev(rcdi);
+	if (adev) {
+		device_lock(&adev->dev);
+		iadrv = ice_get_auxiliary_drv(adev);
+		loaded = iadrv;
+		device_unlock(&adev->dev);
+		ice_put_adev(adev);
+	}
 
 	dev_dbg(ice_pf_to_dev(pf), "RDMA Auxiliary Driver status: %s\n",
 		loaded ? "loaded" : "not loaded");

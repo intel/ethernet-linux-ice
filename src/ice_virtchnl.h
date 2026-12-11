@@ -28,8 +28,23 @@
 #define ICE_DFLT_QUANTA 1024
 #define ICE_MAX_QUANTA_SIZE 4096
 #define ICE_MIN_QUANTA_SIZE 256
-#define calc_quanta_desc(x)	\
-	max_t(u16, 12, min_t(u16, 63, ((x + 66) / 132) * 2 + 4))
+#define ICE_QUANTA_SIZE_GRAN 64
+#define ICE_QUANTA_PKT_SIZE_E800 132
+#define ICE_QUANTA_PKT_SIZE_E830 230
+
+/* E830 budgets one basic descriptor per packet and fetches descriptors in 64B
+ * granules, so the descriptor budget is rounded up to a whole granule.
+ */
+#define ICE_QUANTA_DESC_SIZE 16
+#define ICE_QUANTA_DESC_GRAN 64
+
+/* MAX_DESC must stay strictly below
+ * GLLAN_TCLAN_CACHE_CTL.MIN_ALLOC_THRESH - 4, hence a margin of 5.
+ * ICE_QUANTA_MAX_DESC is the widest value the register field can hold.
+ */
+#define ICE_QUANTA_ALLOC_THRESH_MARGIN 5
+#define ICE_QUANTA_MIN_DESC_E800 12
+#define ICE_QUANTA_MAX_DESC 63
 
 static inline void ice_set_vf_ucast_promisc_bits(unsigned long *mask)
 {

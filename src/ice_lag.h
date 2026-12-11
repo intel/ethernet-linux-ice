@@ -39,6 +39,8 @@ struct ice_lag {
 	s32 bond_mode;
 	int bond_id; /* identify which bond we are in */
 	u16 bond_swid; /* swid for primary interface */
+	bool swid_linked; /* subscribed to the primary's SWID */
+	bool swid_shared; /* own SWID shared with the bond */
 	u8 active_port; /* lport value for the current active port */
 	bool sriov_enabled; /* whether bond is in SR-IOV mode */
 	u8 bonded:1; /* currently bonded */
@@ -54,13 +56,9 @@ struct ice_lag {
 
 	/* placeholder VSI for hanging VF queues from on secondary interface */
 	struct ice_vsi *sec_vf[ICE_MAX_SRIOV_VFS];
-	u16 pf_recipe;
-	u16 lport_recipe;
-	u16 act_act_recipe;
-
-	u16 pfmac_recipe;
 	u16 pfmac_unicst_idx;
 	u16 pfmac_bdcst_idx;
+	u16 pfmac_lacp_idx;
 
 	u16 pf_rx_rule_id;
 	u16 pf_tx_rule_id;
@@ -68,7 +66,8 @@ struct ice_lag {
 	u16 lport_rule_idx;
 	u16 act_act_rule_idx;
 	struct ice_rule_query_data fltr;
-	u16 action_idx;
+	u16 action_idx; /* large action owned (pri) or subscribed (sec) */
+	bool action_valid; /* action_idx holds an allocation or subscription */
 };
 
 /* LAG workqueue struct */
@@ -78,6 +77,8 @@ struct ice_lag_work {
 	struct ice_lag *lag;
 	unsigned long event;
 	struct net_device *event_netdev;
+	/* bond the event was for, only compared, the work holds no reference */
+	struct net_device *upper_netdev;
 	union {
 		struct netdev_notifier_changeupper_info changeupper_info;
 		struct netdev_notifier_bonding_info bonding_info;
@@ -92,9 +93,9 @@ ice_lag_move_node(struct ice_lag *lag, u8 oldport, u8 newport, u8 tc, u32 teid,
 int ice_lag_move_node_sync(struct ice_hw *old_hw, struct ice_hw *new_hw,
 			   struct ice_vsi *new_vsi,
 			   struct iidc_rdma_qset_params *qset);
-void ice_lag_rdma_aa_failover(struct ice_lag *lag,
+void ice_lag_rdma_aa_failover(struct ice_lag *lag, struct ice_pf *lock_pf,
 			      struct iidc_core_dev_info *cdev, u8 dest,
-			      bool locked);
+			      bool notify_aux);
 void ice_lag_sriov_aa_failover(struct ice_lag *lag, u8 dest,
 			       struct ice_pf *e_pf);
 void ice_deinit_lag(struct ice_pf *pf);
@@ -102,6 +103,9 @@ void
 ice_lag_aa_reclaim_nodes(struct iidc_core_dev_info *cdev,
 			 struct iidc_rdma_multi_qset_params *qset);
 void ice_lag_rebuild(struct ice_pf *pf);
+void ice_lag_rebuild_recipes(struct ice_pf *pf);
+void ice_lag_prepare_reset(struct ice_pf *pf);
+void ice_lag_reset_done(struct ice_pf *pf);
 bool ice_lag_is_switchdev_running(struct ice_pf *pf);
 void ice_lag_move_vf_nodes_cfg(struct ice_lag *lag, u8 src_prt, u8 dst_prt);
 u8 ice_lag_prepare_vf_reset(struct ice_lag *lag);

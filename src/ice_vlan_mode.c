@@ -117,19 +117,6 @@ bool ice_is_dvm_ena(struct ice_hw *hw)
 }
 
 /**
- * ice_cache_vlan_mode - cache VLAN mode after DDP is downloaded
- * @hw: pointer to the HW structure
- *
- * This is only called after downloading the DDP and after the global
- * configuration lock has been released because all ports on a device need to
- * cache the VLAN mode.
- */
-static void ice_cache_vlan_mode(struct ice_hw *hw)
-{
-	hw->dvm_ena = ice_aq_is_dvm_ena(hw) ? true : false;
-}
-
-/**
  * ice_pkg_supports_dvm - find out if DDP supports DVM
  * @hw: pointer to the HW structure
  */
@@ -193,6 +180,32 @@ static bool ice_is_dvm_supported(struct ice_hw *hw)
 	}
 
 	return true;
+}
+
+/**
+ * ice_cache_vlan_mode - cache VLAN mode after DDP is downloaded
+ * @hw: pointer to the HW structure
+ *
+ * This is only called after downloading the DDP and after the global
+ * configuration lock has been released because all ports on a device need to
+ * cache the VLAN mode.
+ */
+static void ice_cache_vlan_mode(struct ice_hw *hw)
+{
+	hw->dvm_ena = ice_aq_is_dvm_ena(hw);
+#define ICE_DVM_SET_WAIT_MS	2000
+#define ICE_DVM_SET_POLL_MS	20
+	if (hw->dvm_ena || !ice_is_dvm_supported(hw))
+		return;
+
+	/* PFs that rebuild together after a reset can get here before the PF
+	 * that downloaded the DDP has set DVM
+	 */
+	for (int waited = 0; waited < ICE_DVM_SET_WAIT_MS && !hw->dvm_ena;
+	     waited += ICE_DVM_SET_POLL_MS) {
+		msleep(ICE_DVM_SET_POLL_MS);
+		hw->dvm_ena = ice_aq_is_dvm_ena(hw);
+	}
 }
 
 #define ICE_EXTERNAL_VLAN_ID_FV_IDX			11

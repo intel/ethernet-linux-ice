@@ -309,6 +309,11 @@ ice_parse_ieee_etscfg_tlv(struct ice_lldp_org_tlv *tlv,
 {
 	struct ice_dcb_ets_cfg *etscfg;
 	u8 *buf = tlv->tlvinfo;
+	u16 len;
+
+	len = FIELD_GET(ICE_LLDP_TLV_LEN_M, ntohs(tlv->typelen));
+	if (len < ICE_IEEE_ETS_TLV_LEN)
+		return;
 
 	/* First Octet post subtype
 	 * --------------------------
@@ -340,6 +345,11 @@ ice_parse_ieee_etsrec_tlv(struct ice_lldp_org_tlv *tlv,
 			  struct ice_dcbx_cfg *dcbcfg)
 {
 	u8 *buf = tlv->tlvinfo;
+	u16 len;
+
+	len = FIELD_GET(ICE_LLDP_TLV_LEN_M, ntohs(tlv->typelen));
+	if (len < ICE_IEEE_ETS_TLV_LEN)
+		return;
 
 	/* Begin parsing at Priority Assignment Table (offset 1 in buf) */
 	ice_parse_ieee_ets_common_tlv(&buf[1], &dcbcfg->etsrec);
@@ -357,6 +367,11 @@ ice_parse_ieee_pfccfg_tlv(struct ice_lldp_org_tlv *tlv,
 			  struct ice_dcbx_cfg *dcbcfg)
 {
 	u8 *buf = tlv->tlvinfo;
+	u16 len;
+
+	len = FIELD_GET(ICE_LLDP_TLV_LEN_M, ntohs(tlv->typelen));
+	if (len < ICE_IEEE_PFC_TLV_LEN)
+		return;
 
 	/* ----------------------------------------
 	 * |will-|MBC  | Re-  | PFC |  PFC Enable  |
@@ -408,8 +423,11 @@ ice_parse_ieee_app_tlv(struct ice_lldp_org_tlv *tlv,
 	 *        -----------------------------------------
 	 *   Bits:|23    21|20 19|18 16|15                0|
 	 *        -----------------------------------------
+	 *
+	 * buf[len] is the last octet of the TLV, so only parse entries
+	 * whose three octets all fit.
 	 */
-	while (offset < len) {
+	while (offset + 2 <= len) {
 		dcbcfg->app[i].priority = FIELD_GET(ICE_IEEE_APP_PRIO_M,
 						    buf[offset]);
 		dcbcfg->app[i].selector = FIELD_GET(ICE_IEEE_APP_SEL_M,
@@ -464,17 +482,24 @@ ice_parse_ieee_tlv(struct ice_lldp_org_tlv *tlv, struct ice_dcbx_cfg *dcbcfg)
  * ice_parse_cee_pgcfg_tlv
  * @tlv: CEE DCBX PG CFG TLV
  * @dcbcfg: Local store to update ETS CFG data
+ * @len: number of valid bytes available in tlv->tlvinfo
  *
  * Parses CEE DCBX PG CFG TLV
  */
 static void
 ice_parse_cee_pgcfg_tlv(struct ice_cee_feat_tlv *tlv,
-			struct ice_dcbx_cfg *dcbcfg)
+			struct ice_dcbx_cfg *dcbcfg, u16 len)
 {
 	struct ice_dcb_ets_cfg *etscfg;
 	u8 *buf = tlv->tlvinfo;
 	u16 offset = 0;
 	int i;
+
+	/* Priority Group Table (4) + PG Percentage Table (8) +
+	 * Number of TCs supported (1) = 13 bytes
+	 */
+	if (len < 13)
+		return;
 
 	etscfg = &dcbcfg->etscfg;
 
@@ -521,14 +546,19 @@ ice_parse_cee_pgcfg_tlv(struct ice_cee_feat_tlv *tlv,
  * ice_parse_cee_pfccfg_tlv
  * @tlv: CEE DCBX PFC CFG TLV
  * @dcbcfg: Local store to update PFC CFG data
+ * @len: number of valid bytes available in tlv->tlvinfo
  *
  * Parses CEE DCBX PFC CFG TLV
  */
 static void
 ice_parse_cee_pfccfg_tlv(struct ice_cee_feat_tlv *tlv,
-			 struct ice_dcbx_cfg *dcbcfg)
+			 struct ice_dcbx_cfg *dcbcfg, u16 len)
 {
 	u8 *buf = tlv->tlvinfo;
+
+	/* PFC Enable (1) + PFC TCs (1) = 2 bytes */
+	if (len < 2)
+		return;
 
 	if (tlv->en_will_err & ICE_CEE_FEAT_TLV_WILLING_M)
 		dcbcfg->pfc.willing = 1;
@@ -546,18 +576,17 @@ ice_parse_cee_pfccfg_tlv(struct ice_cee_feat_tlv *tlv,
  * ice_parse_cee_app_tlv
  * @tlv: CEE DCBX APP TLV
  * @dcbcfg: Local store to update APP PRIO data
+ * @len: number of valid bytes available in tlv->tlvinfo
  *
  * Parses CEE DCBX APP PRIO TLV
  */
 static void
-ice_parse_cee_app_tlv(struct ice_cee_feat_tlv *tlv, struct ice_dcbx_cfg *dcbcfg)
+ice_parse_cee_app_tlv(struct ice_cee_feat_tlv *tlv, struct ice_dcbx_cfg *dcbcfg,
+		      u16 len)
 {
-	u16 len, typelen, offset = 0;
 	struct ice_cee_app_prio *app;
+	u16 offset = 0;
 	u8 i;
-
-	typelen = ntohs(tlv->hdr.typelen);
-	len = FIELD_GET(ICE_LLDP_TLV_LEN_M, typelen);
 
 	dcbcfg->numapps = len / sizeof(*app);
 	if (!dcbcfg->numapps)
@@ -610,6 +639,7 @@ ice_parse_cee_tlv(struct ice_lldp_org_tlv *tlv, struct ice_dcbx_cfg *dcbcfg)
 	u8 subtype, feat_tlv_count = 0;
 	u16 len, tlvlen, typelen;
 	u32 ouisubtype;
+	u8 *tlv_end;
 
 	ouisubtype = ntohl(tlv->ouisubtype);
 	subtype = FIELD_GET(ICE_LLDP_TLV_SUBTYPE_M, ouisubtype);
@@ -625,22 +655,45 @@ ice_parse_cee_tlv(struct ice_lldp_org_tlv *tlv, struct ice_dcbx_cfg *dcbcfg)
 	if (tlvlen <= len)
 		return;
 
+	/* Sub-TLVs must never be walked past the end of this TLV's own
+	 * declared extent.
+	 */
+	tlv_end = (u8 *)tlv + sizeof(tlv->typelen) + tlvlen;
 	sub_tlv = (struct ice_cee_feat_tlv *)((char *)tlv + len);
 	while (feat_tlv_count < ICE_CEE_MAX_FEAT_TYPE) {
-		u16 sublen;
+		u16 sublen, subval_len;
+
+		if ((u8 *)sub_tlv + sizeof(sub_tlv->hdr.typelen) > tlv_end)
+			return;
 
 		typelen = ntohs(sub_tlv->hdr.typelen);
 		sublen = FIELD_GET(ICE_LLDP_TLV_LEN_M, typelen);
 		subtype = FIELD_GET(ICE_LLDP_TLV_TYPE_M, typelen);
+
+		/* sublen covers hdr.operver + hdr.maxver + en_will_err +
+		 * subtype + tlvinfo. Make sure it can hold at least those
+		 * fixed fields and that the whole sub-TLV stays inside the
+		 * parent TLV before dispatching to a subtype parser.
+		 */
+		if (sublen < offsetof(struct ice_cee_feat_tlv, tlvinfo) -
+			     sizeof(sub_tlv->hdr.typelen) ||
+		    (u8 *)sub_tlv + sizeof(sub_tlv->hdr.typelen) + sublen >
+			    tlv_end)
+			return;
+
+		subval_len = sublen -
+			     (offsetof(struct ice_cee_feat_tlv, tlvinfo) -
+			      sizeof(sub_tlv->hdr.typelen));
+
 		switch (subtype) {
 		case ICE_CEE_SUBTYPE_PG_CFG:
-			ice_parse_cee_pgcfg_tlv(sub_tlv, dcbcfg);
+			ice_parse_cee_pgcfg_tlv(sub_tlv, dcbcfg, subval_len);
 			break;
 		case ICE_CEE_SUBTYPE_PFC_CFG:
-			ice_parse_cee_pfccfg_tlv(sub_tlv, dcbcfg);
+			ice_parse_cee_pfccfg_tlv(sub_tlv, dcbcfg, subval_len);
 			break;
 		case ICE_CEE_SUBTYPE_APP_PRI:
-			ice_parse_cee_app_tlv(sub_tlv, dcbcfg);
+			ice_parse_cee_app_tlv(sub_tlv, dcbcfg, subval_len);
 			break;
 		default:
 			return;	/* Invalid Sub-type return */
@@ -666,6 +719,11 @@ ice_parse_org_tlv(struct ice_lldp_org_tlv *tlv, struct ice_dcbx_cfg *dcbcfg)
 {
 	u32 ouisubtype;
 	u32 oui;
+	u16 len;
+
+	len = FIELD_GET(ICE_LLDP_TLV_LEN_M, ntohs(tlv->typelen));
+	if (len < sizeof(tlv->ouisubtype))
+		return;
 
 	ouisubtype = ntohl(tlv->ouisubtype);
 	oui = FIELD_GET(ICE_LLDP_TLV_OUI_M, ouisubtype);
@@ -704,13 +762,22 @@ static int ice_lldp_to_dcb_cfg(u8 *lldpmib, struct ice_dcbx_cfg *dcbcfg)
 	lldpmib += ETH_HLEN;
 	tlv = (struct ice_lldp_org_tlv *)lldpmib;
 	while (1) {
+		/* offset is relative to lldpmib, which has already been
+		 * advanced past the Ethernet header, so only
+		 * ICE_LLDPDU_SIZE - ETH_HLEN bytes remain. Stop if the
+		 * next TLV header itself would not fit.
+		 */
+		if (offset + sizeof(typelen) > ICE_LLDPDU_SIZE - ETH_HLEN)
+			break;
+
 		typelen = ntohs(tlv->typelen);
 		type = FIELD_GET(ICE_LLDP_TLV_TYPE_M, typelen);
 		len = FIELD_GET(ICE_LLDP_TLV_LEN_M, typelen);
 		offset += sizeof(typelen) + len;
 
 		/* END TLV or beyond LLDPDU size */
-		if (type == ICE_TLV_TYPE_END || offset > ICE_LLDPDU_SIZE)
+		if (type == ICE_TLV_TYPE_END ||
+		    offset > ICE_LLDPDU_SIZE - ETH_HLEN)
 			break;
 
 		switch (type) {

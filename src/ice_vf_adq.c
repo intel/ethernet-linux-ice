@@ -7,8 +7,20 @@
 #include "ice_tc_lib.h"
 #include "ice_vf_lib_private.h"
 
+/**
+ * ice_get_vf_adq_vsi - get the VSI backing a VF ADQ channel
+ * @vf: VF that owns the channel
+ * @tc: TC used to access channel specific vsi_idx
+ *
+ * Return: the channel VSI, or NULL if the channel VSI has not been set up
+ * (e.g. after ENABLE_CHANNELS but before the VF reset that creates it) or
+ * has been released.
+ */
 struct ice_vsi *ice_get_vf_adq_vsi(struct ice_vf *vf, u8 tc)
 {
+	if (!ice_vf_adq_vsi_valid(vf, tc))
+		return NULL;
+
 	return vf->pf->vsi[vf->ch[tc].vsi_idx];
 }
 
@@ -532,7 +544,7 @@ void ice_vf_q_id_get_vsi_q_id(struct ice_vf *vf, u16 vf_q_id, u16 *t_tc,
 	/* Update the VSI and TC based on per TC queue region and offset */
 	if (tc + 1U < max_chnl_tc && vf_q_id == vf->ch[tc + 1].offset &&
 	    tc < vf->num_tc && ice_is_vf_adq_ena(vf)) {
-		vsi = vf->pf->vsi[vf->ch[tc + 1].vsi_idx];
+		vsi = ice_get_vf_adq_vsi(vf, tc + 1);
 		tc++;
 	}
 
