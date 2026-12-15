@@ -147,6 +147,31 @@ static inline int ice_skb_pad(void)
 
 #define ICE_TXD_LAST_DESC_CMD (ICE_TX_DESC_CMD_EOP | ICE_TX_DESC_CMD_RS)
 
+/* Reached only through ice.h, which pulls in <linux/netdevice.h> and
+ * <linux/skbuff.h> first, so the feature probes below are meaningful.
+ */
+#ifdef NETIF_F_GSO_PARTIAL
+#define ICE_GSO_TUNNEL_GRE_CSUM		SKB_GSO_GRE_CSUM
+#else
+#define ICE_GSO_TUNNEL_GRE_CSUM		0
+#endif /* NETIF_F_GSO_PARTIAL */
+
+#ifdef NETIF_F_GSO_IPXIP4
+#define ICE_GSO_TUNNEL_IPXIP		(SKB_GSO_IPXIP4 | SKB_GSO_IPXIP6)
+#elif defined(NETIF_F_GSO_IPIP)
+#define ICE_GSO_TUNNEL_IPXIP		(SKB_GSO_IPIP | SKB_GSO_SIT)
+#else
+#define ICE_GSO_TUNNEL_IPXIP		0
+#endif /* NETIF_F_GSO_IPXIP4 */
+
+/* GSO types for which ice_tso() parses the inner headers. A frame with
+ * skb->encapsulation set but none of these bits is internally inconsistent:
+ * ice_tso() would mistake the outer L4 header for the segmentation header.
+ */
+#define ICE_TXD_GSO_TUNNEL_MASK						\
+	(SKB_GSO_GRE | ICE_GSO_TUNNEL_GRE_CSUM | ICE_GSO_TUNNEL_IPXIP |	\
+	 SKB_GSO_UDP_TUNNEL | SKB_GSO_UDP_TUNNEL_CSUM)
+
 struct ice_tx_buf {
 	struct ice_tx_desc *next_to_watch;
 	union {

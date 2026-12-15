@@ -25,7 +25,7 @@
  * an appropriate message.
  */
 #define IIDC_MAJOR_VER		11
-#define IIDC_MINOR_VER		0
+#define IIDC_MINOR_VER		1
 
 enum iidc_event_type {
 	IIDC_EVENT_BEFORE_MTU_CHANGE,

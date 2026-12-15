@@ -3442,16 +3442,16 @@ static int ice_release_recipe_res(struct ice_hw *hw,
 {
 	DECLARE_BITMAP(r_bitmap, ICE_MAX_NUM_RECIPES);
 	struct ice_switch_info *sw = hw->switch_info;
-	int status = 0;
 	u16 num_recp, num_prof;
-	u8 rid, prof, i, j;
+	int status = 0;
+	u8 rid, prof;
 
 	num_recp = bitmap_weight(recp->r_bitmap, ICE_MAX_NUM_RECIPES);
-	for (i = 0; i < num_recp; i++) {
+	for (u16 i = 0; i < num_recp; i++) {
 		rid = (u8)find_first_bit(recp->r_bitmap, ICE_MAX_NUM_RECIPES);
 		num_prof = bitmap_weight(recipe_to_profile[rid],
 					 ICE_MAX_NUM_PROFILES);
-		for (j = 0; j < num_prof; j++) {
+		for (u16 j = 0; j < num_prof; j++) {
 			prof = (u8)find_first_bit(recipe_to_profile[rid],
 						  ICE_MAX_NUM_PROFILES);
 			status = ice_aq_get_recipe_to_profile(hw, prof,
@@ -3482,6 +3482,26 @@ static int ice_release_recipe_res(struct ice_hw *hw,
 
 exit:
 	return status;
+}
+
+/**
+ * ice_release_single_recipe - disassociate and free one plain (non-chained)
+ *			      recipe resource
+ * @hw: pointer to the hardware structure
+ * @rid: recipe ID to unassociate from its mapped profile(s) and free
+ *
+ * Thin wrapper that delegates to ice_release_recipe_res() with a single-bit
+ * recipe bitmap. Intended for callers outside this file that only ever
+ * created one plain recipe (e.g. ice_lag.c's RDMA large-action recipe) and
+ * so have no struct ice_sw_recipe of their own to pass in.
+ */
+int ice_release_single_recipe(struct ice_hw *hw, u16 rid)
+{
+	struct ice_sw_recipe recp = {};
+
+	set_bit(rid, recp.r_bitmap);
+
+	return ice_release_recipe_res(hw, &recp);
 }
 
 /* ice_init_port_info - Initialize port_info with switch configuration data
@@ -4780,6 +4800,7 @@ ice_remove_rule_internal(struct ice_hw *hw, struct ice_sw_recipe *recp_list,
 		status = -ENOENT;
 		goto exit;
 	}
+	vsi_handle = f_entry->fltr_info.vsi_handle;
 
 	if (list_elem->fltr_info.fltr_act != ICE_FWD_TO_VSI_LIST) {
 		remove_rule = true;
@@ -4792,6 +4813,10 @@ ice_remove_rule_internal(struct ice_hw *hw, struct ice_sw_recipe *recp_list,
 		 * remove this rule, but do not modify the list, as it
 		 * is in-use by other rules.
 		 */
+		if (!test_bit(vsi_handle, list_elem->vsi_list_info->vsi_map)) {
+			status = -ENOENT;
+			goto exit;
+		}
 		list_elem->vsi_list_info->ref_cnt--;
 		remove_rule = true;
 	} else {
@@ -4800,7 +4825,6 @@ ice_remove_rule_internal(struct ice_hw *hw, struct ice_sw_recipe *recp_list,
 		 * for a single VSI. Update the vsi_list first, and only
 		 * remove the rule if there are no further VSIs in this list.
 		 */
-		vsi_handle = f_entry->fltr_info.vsi_handle;
 		status = ice_rem_update_vsi_list(hw, vsi_handle, list_elem);
 		if (status)
 			goto exit;
@@ -7091,6 +7115,10 @@ static u16 ice_find_recp(struct ice_hw *hw, struct ice_prot_lkup_ext *lkup_exts,
 						hw->switch_info->recp_list, i,
 						&refresh_required, is_add))
 				continue;
+		} else if (!recp[i].recp_created &&
+			   ice_get_recp_frm_fw(hw, hw->switch_info->recp_list,
+					       i, &refresh_required, is_add)) {
+			continue;
 		}
 
 		/* if number of words we are looking for match */

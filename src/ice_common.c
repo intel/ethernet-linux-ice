@@ -789,8 +789,7 @@ static int ice_init_fltr_mgmt_struct(struct ice_hw *hw)
 	struct ice_switch_info *sw;
 	int status;
 
-	hw->switch_info = (struct ice_switch_info *)
-			  kzalloc(sizeof(*hw->switch_info), GFP_KERNEL);
+	hw->switch_info = kzalloc(sizeof(*hw->switch_info), GFP_KERNEL);
 	sw = hw->switch_info;
 
 	if (!sw)
@@ -1041,8 +1040,7 @@ int ice_init_hw(struct ice_hw *hw)
 	ice_parse_erot_presence(hw);
 
 	if (!hw->port_info)
-		hw->port_info = (struct ice_port_info *)
-			kzalloc(sizeof(*hw->port_info), GFP_KERNEL);
+		hw->port_info = kzalloc(sizeof(*hw->port_info), GFP_KERNEL);
 	if (!hw->port_info) {
 		status = -ENOMEM;
 		goto err_unroll_cqinit;
@@ -1080,8 +1078,7 @@ int ice_init_hw(struct ice_hw *hw)
 	if (status)
 		goto err_unroll_sched;
 
-	pcaps = (struct ice_aqc_get_phy_caps_data *)
-		kzalloc(sizeof(*pcaps), GFP_KERNEL);
+	pcaps = kzalloc(sizeof(*pcaps), GFP_KERNEL);
 	if (!pcaps) {
 		status = -ENOMEM;
 		goto err_unroll_sched;
@@ -6389,6 +6386,7 @@ ice_ena_vsi_txq(struct ice_port_info *pi, u16 vsi_handle, u8 tc, u16 q_handle,
 {
 	struct ice_aqc_txsched_elem_data node = { 0 };
 	struct ice_sched_node *parent;
+	struct ice_sched_node *leaf;
 	struct ice_q_ctx *q_ctx;
 	struct ice_hw *hw;
 	int status;
@@ -6465,8 +6463,15 @@ ice_ena_vsi_txq(struct ice_port_info *pi, u16 vsi_handle, u8 tc, u16 q_handle,
 	/* add a leaf node into scheduler tree queue layer */
 	status = ice_sched_add_node(pi, hw->num_tx_sched_layers - 1, &node,
 				    NULL, le16_to_cpu(buf->txqs[0].txq_id));
-	if (!status)
+	if (!status) {
+		/* owner assignment is best-effort; the queue is already
+		 * enabled in HW and the SW node added at this point
+		 */
+		leaf = parent->children[parent->num_children - 1];
+		if (leaf && ICE_TXSCHED_GET_NODE_TEID(leaf) == q_ctx->q_teid)
+			leaf->owner = ICE_SCHED_NODE_OWNER_LAN;
 		status = ice_sched_replay_q_bw(pi, q_ctx);
+	}
 
 ena_txq_exit:
 	mutex_unlock(&pi->sched_lock);
@@ -6649,6 +6654,7 @@ ice_ena_vsi_rdma_qset(struct ice_port_info *pi, u16 vsi_handle, u8 tc,
 	struct ice_aqc_txsched_elem_data node = { 0 };
 	struct ice_aqc_add_rdma_qset_data *buf;
 	struct ice_sched_node *parent;
+	struct ice_sched_node *leaf;
 	struct ice_hw *hw;
 	u16 i, buf_size;
 	int status;
@@ -6703,6 +6709,13 @@ ice_ena_vsi_rdma_qset(struct ice_port_info *pi, u16 vsi_handle, u8 tc,
 					    &node, NULL, 0);
 		if (status)
 			break;
+		/* owner assignment is best-effort; the qset is already
+		 * enabled in HW and the SW node added at this point
+		 */
+		leaf = parent->children[parent->num_children - 1];
+		if (leaf && ICE_TXSCHED_GET_NODE_TEID(leaf) ==
+		    le32_to_cpu(node.node_teid))
+			leaf->owner = ICE_SCHED_NODE_OWNER_RDMA;
 		qset_teid[i] = le32_to_cpu(node.node_teid);
 	}
 rdma_error_exit:
@@ -7351,6 +7364,19 @@ static bool ice_is_main_vsi(struct ice_hw *hw, u16 vsi_handle)
 }
 
 /**
+ * ice_replay_pending - check whether a replay started and did not finish
+ * @sw: pointer to switch info struct
+ */
+static bool ice_replay_pending(struct ice_switch_info *sw)
+{
+	for (int i = 0; i < ICE_MAX_NUM_RECIPES; i++)
+		if (!list_empty(&sw->recp_list[i].filt_replay_rules))
+			return true;
+
+	return false;
+}
+
+/**
  * ice_replay_pre_init - replay pre initialization
  * @hw: pointer to the HW struct
  * @sw: pointer to switch info struct for which function initializes filters
@@ -7363,15 +7389,18 @@ ice_replay_pre_init(struct ice_hw *hw, struct ice_switch_info *sw)
 	int status;
 	u8 i;
 
-	/* Delete old entries from replay filter list head if there is any */
-	ice_rm_sw_replay_rule_info(hw, sw);
-	/* In start of replay, move entries into replay_rules list, it
-	 * will allow adding rules entries back to filt_rules list,
-	 * which is operational list.
+	/* A replay retried after an error still holds the rules to restore,
+	 * the operational lists only have what the failed attempt restored.
 	 */
-	for (i = 0; i < ICE_MAX_NUM_RECIPES; i++)
-		list_replace_init(&sw->recp_list[i].filt_rules,
-				  &sw->recp_list[i].filt_replay_rules);
+	if (!ice_replay_pending(sw)) {
+		/* In start of replay, move entries into replay_rules list, it
+		 * will allow adding rules entries back to filt_rules list,
+		 * which is operational list.
+		 */
+		for (i = 0; i < ICE_MAX_NUM_RECIPES; i++)
+			list_replace_init(&sw->recp_list[i].filt_rules,
+					  &sw->recp_list[i].filt_replay_rules);
+	}
 	ice_sched_replay_agg_vsi_preinit(hw);
 
 	status = ice_sched_replay_root_node_bw(hw->port_info);

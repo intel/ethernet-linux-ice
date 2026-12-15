@@ -1026,7 +1026,6 @@ struct ice_pf {
 	struct work_struct serv_task;
 	struct mutex avail_q_mutex;	/* protects access to avail_[rx|tx]qs */
 	struct mutex sw_mutex;		/* lock for protecting VSI alloc flow */
-	struct mutex tc_mutex;		/* lock to protect TC changes */
 	struct mutex adev_mutex;	/* lock to protect aux device access */
 	struct mutex lag_mutex;		/* lock protects the lag struct */
 	u32 msg_enable;
@@ -1153,6 +1152,7 @@ struct ice_pf {
 	bool past_synce_lock;
 #endif /* NOT_FOR_UPSTREAM && BLOCK_DPLL_FREERUN */
 	u8 n_quanta_prof_used;
+	u16 quanta_prof_size[GLCOMM_QUANTA_PROF_MAX_INDEX];
 #ifdef HAVE_HWMON_DEVICE_REGISTER_WITH_INFO
 	struct device *hwmon_dev;
 #endif
@@ -1803,12 +1803,13 @@ int ice_schedule_reset(struct ice_pf *pf, enum ice_reset_req reset);
 void ice_print_link_msg(struct ice_vsi *vsi, bool isup, u16 link_speed);
 int ice_plug_aux_dev(struct iidc_core_dev_info *cdev_info, const char *name);
 void ice_unplug_aux_dev(struct iidc_core_dev_info *cdev_info);
+const char *ice_rdma_aux_name(const struct iidc_core_dev_info *cdev_info);
 int ice_plug_aux_devs(struct ice_pf *pf);
 void ice_unplug_aux_devs(struct ice_pf *pf);
 int ice_init_aux_devices(struct ice_pf *pf);
 int
 ice_for_each_aux(struct ice_pf *pf, void *data,
-		 int (*fn)(struct iidc_core_dev_info *, void *, bool));
+		 int (*fn)(struct iidc_core_dev_info *, void *));
 #ifdef CONFIG_PM
 void ice_cdev_info_refresh_msix(struct ice_pf *pf);
 #endif /* CONFIG_PM */

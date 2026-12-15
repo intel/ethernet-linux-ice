@@ -69,6 +69,13 @@ struct ice_vf *ice_get_vf_by_id(struct ice_pf *pf, u32 vf_id)
 	return NULL;
 }
 
+/* ice_get_vf_by_dev - Get pointer to VF by using PCI device
+ * @dev: pointer to the PCI device that corresponds to the VF
+ *
+ * This function takes a reference on the VF which must be released by
+ * calling ice_put_vf() when the caller has finished accessing the VF
+ * structure.
+ */
 struct ice_vf *ice_get_vf_by_dev(struct device *dev)
 {
 	struct pci_dev *vfdev;
@@ -83,8 +90,11 @@ struct ice_vf *ice_get_vf_by_dev(struct device *dev)
 
 	rcu_read_lock();
 	ice_for_each_vf_rcu(pf, bkt, vf) {
-		if (vf->vfdev == vfdev)
+		if (vf->vfdev == vfdev) {
+			if (!kref_get_unless_zero(&vf->refcnt))
+				vf = NULL;
 			break;
+		}
 	}
 	rcu_read_unlock();
 
@@ -1169,6 +1179,7 @@ rss_lut_vf_attr_show(struct device *dev, struct device_attribute *attr,
 {
 	struct ice_vf *vf = ice_get_vf_by_dev(dev);
 	struct ice_vsi *vsi;
+	ssize_t ret;
 
 	if (!vf)
 		return -ENOENT;
@@ -1176,10 +1187,14 @@ rss_lut_vf_attr_show(struct device *dev, struct device_attribute *attr,
 	vsi = ice_get_vf_vsi(vf);
 	if (!vsi) {
 		dev_err(dev, "%s: VSI for this VF is null!", __func__);
+		ice_put_vf(vf);
 		return -ENOENT;
 	}
 
-	return sysfs_emit(buf, "%u\n", vsi->rss_table_size);
+	ret = sysfs_emit(buf, "%u\n", vsi->rss_table_size);
+	ice_put_vf(vf);
+
+	return ret;
 }
 
 static ssize_t
@@ -1192,6 +1207,7 @@ rss_lut_vf_attr_store(struct device *dev, struct device_attribute *attr,
 	struct ice_vsi *vsi;
 	struct ice_pf *pf;
 	struct ice_hw *hw;
+	ssize_t ret;
 
 	if (!vf)
 		return -ENOENT;
@@ -1199,13 +1215,17 @@ rss_lut_vf_attr_store(struct device *dev, struct device_attribute *attr,
 	vsi = ice_get_vf_vsi(vf);
 	if (!vsi) {
 		dev_err(dev, "%s: VSI for this VF is null!", __func__);
+		ice_put_vf(vf);
 		return -ENOENT;
 	}
 
 	pf = pci_get_drvdata(pdev);
 	hw = &pf->hw;
 
-	return ice_vsi_alloc_rss_lut(hw, dev, vsi, buf, count);
+	ret = ice_vsi_alloc_rss_lut(hw, dev, vsi, buf, count);
+	ice_put_vf(vf);
+
+	return ret;
 }
 
 static int ice_init_vf_rss_lut_sysfs(struct ice_vf *vf)
@@ -1217,6 +1237,20 @@ static int ice_init_vf_rss_lut_sysfs(struct ice_vf *vf)
 	vf->rss_lut_attr = tmp;
 
 	return device_create_file(&vf->vfdev->dev, &vf->rss_lut_attr);
+}
+
+static bool
+ice_is_transmit_lldp_enabled(struct ice_pf *pf)
+{
+	struct ice_vf *vf;
+	unsigned int bkt;
+
+	ice_for_each_vf(pf, bkt, vf) {
+		if (vf->transmit_lldp)
+			return true;
+	}
+
+	return false;
 }
 
 /**
@@ -1304,6 +1338,11 @@ int ice_handle_vf_tx_lldp(struct ice_vf *vf, bool ena)
 		return -EPERM;
 	}
 
+	if (ena && ice_is_transmit_lldp_enabled(pf)) {
+		dev_err(dev, "Only a single VF per port is allowed to transmit LLDP packets, ignoring the settings");
+		return -EPERM;
+	}
+
 	allow_override = ena ? ice_vsi_ctx_set_allow_override
 			     : ice_vsi_ctx_clear_allow_override;
 
@@ -1311,6 +1350,16 @@ int ice_handle_vf_tx_lldp(struct ice_vf *vf, bool ena)
 		return -ENOENT;
 
 	vf->transmit_lldp = ena;
+
+	vsi = ice_get_main_vsi(pf);
+	if (!vsi)
+		return -ENOENT;
+	/* If VF can transmit LLDP, then PF cannot and vice versa */
+	allow_override = ena ? ice_vsi_ctx_clear_allow_override
+			     : ice_vsi_ctx_set_allow_override;
+
+	if (ice_vsi_update_security(vsi, allow_override))
+		return -ENOENT;
 
 	return 0;
 }
@@ -1320,11 +1369,15 @@ transmit_lldp_vf_attr_show(struct device *dev, struct device_attribute *attr,
 			   char *buf)
 {
 	struct ice_vf *vf = ice_get_vf_by_dev(dev);
+	ssize_t ret;
 
 	if (!vf)
 		return -ENOENT;
 
-	return sysfs_emit(buf, "%u\n", vf->transmit_lldp);
+	ret = sysfs_emit(buf, "%u\n", vf->transmit_lldp);
+	ice_put_vf(vf);
+
+	return ret;
 }
 
 static ssize_t
@@ -1342,20 +1395,26 @@ transmit_lldp_vf_attr_store(struct device *dev, struct device_attribute *attr,
 		return -ENOENT;
 
 	pf = pci_get_drvdata(pdev);
-	if (!pf)
+	if (!pf) {
+		ice_put_vf(vf);
 		return -ENOENT;
+	}
 
 	err = kstrtobool(buf, &ena);
-	if (err)
+	if (err) {
+		ice_put_vf(vf);
 		return -EINVAL;
+	}
 
 	if (ena == vf->transmit_lldp) {
 		dev_dbg(dev, "Transmit LLDP value already set for VF %d",
 			vf->vf_id);
+		ice_put_vf(vf);
 		return count;
 	}
 
 	err = ice_handle_vf_tx_lldp(vf, ena);
+	ice_put_vf(vf);
 	if (err)
 		return err;
 
@@ -1393,10 +1452,13 @@ static ssize_t sw_cross_timestamp_store(struct device *dev,
 	if (!vf)
 		return -ENOENT;
 
-	if (kstrtobool(buf, &ena))
+	if (kstrtobool(buf, &ena)) {
+		ice_put_vf(vf);
 		return -EINVAL;
+	}
 
 	vf->sw_crosststamp_ena = ena;
+	ice_put_vf(vf);
 
 	return len;
 }
@@ -1413,11 +1475,15 @@ static ssize_t sw_cross_timestamp_show(struct device *dev,
 				       struct device_attribute *attr, char *buf)
 {
 	struct ice_vf *vf = ice_get_vf_by_dev(dev);
+	ssize_t ret;
 
 	if (!vf)
 		return -ENOENT;
 
-	return sysfs_emit(buf, "%u\n", vf->sw_crosststamp_ena);
+	ret = sysfs_emit(buf, "%u\n", vf->sw_crosststamp_ena);
+	ice_put_vf(vf);
+
+	return ret;
 }
 
 #endif /* CONFIG_X86 && VIRTCHNL_PTP_SUPPORT */

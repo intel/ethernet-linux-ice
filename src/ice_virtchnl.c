@@ -2648,6 +2648,79 @@ static int ice_vf_cfg_qs_bw(struct ice_vf *vf, u16 num_queues)
 }
 
 /**
+ * ice_quanta_max_desc - upper bound for the quanta descriptor budget
+ * @hw: pointer to the HW struct
+ *
+ * The threshold is read rather than assumed because ice_dev_onetime_setup(),
+ * the only place that programs it, is built for FPGA and switch mode only.
+ */
+static u16 ice_quanta_max_desc(struct ice_hw *hw)
+{
+	u32 thresh = FIELD_GET(GLLAN_TCLAN_CACHE_CTL_MIN_ALLOC_THRESH_M,
+			       rd32(hw, GLLAN_TCLAN_CACHE_CTL));
+
+	if (thresh <= ICE_QUANTA_ALLOC_THRESH_MARGIN)
+		return ICE_QUANTA_MAX_DESC;
+
+	return min_t(u16, thresh - ICE_QUANTA_ALLOC_THRESH_MARGIN,
+		     ICE_QUANTA_MAX_DESC);
+}
+
+/**
+ * ice_calc_quanta_desc - compute the descriptor budget for a quanta profile
+ * @hw: pointer to the HW struct
+ * @quanta_size: quanta size in bytes
+ *
+ * Return: value to program into GLCOMM_QUANTA_PROF.MAX_DESC.
+ */
+static u16 ice_calc_quanta_desc(struct ice_hw *hw, u16 quanta_size)
+{
+	u16 n_desc, n_pkt;
+
+	if (hw->mac_type == ICE_MAC_E830) {
+		n_pkt = DIV_ROUND_UP(quanta_size, ICE_QUANTA_PKT_SIZE_E830);
+		n_desc = ALIGN(n_pkt * ICE_QUANTA_DESC_SIZE,
+			       ICE_QUANTA_DESC_GRAN) / ICE_QUANTA_DESC_SIZE;
+	} else {
+		n_pkt = (quanta_size + ICE_QUANTA_PKT_SIZE_E800 / 2) /
+			ICE_QUANTA_PKT_SIZE_E800;
+		n_desc = max_t(u16, ICE_QUANTA_MIN_DESC_E800, n_pkt * 2 + 4);
+	}
+
+	return min_t(u16, ice_quanta_max_desc(hw), n_desc);
+}
+
+/**
+ * ice_vf_get_quanta_prof - find or allocate a quanta profile of the PF
+ * @pf: pointer to the PF struct
+ * @quanta_size: requested quanta size
+ * @per_pf: number of quanta profiles owned by each PF
+ *
+ * Return: profile offset from the PF's first (reserved default) profile,
+ * or -ENOSPC if @quanta_size is new and the PF has no free profile left.
+ */
+static int ice_vf_get_quanta_prof(struct ice_pf *pf, u16 quanta_size,
+				  u16 per_pf)
+{
+	u8 n_used = pf->n_quanta_prof_used;
+
+	if (quanta_size == ICE_DFLT_QUANTA)
+		return 0;
+
+	for (int i = 0; i < n_used; i++)
+		if (pf->quanta_prof_size[i] == quanta_size)
+			return i + 1;
+
+	if (n_used + 1 >= per_pf)
+		return -ENOSPC;
+
+	pf->quanta_prof_size[n_used] = quanta_size;
+	pf->n_quanta_prof_used++;
+
+	return n_used + 1;
+}
+
+/**
  * ice_vf_cfg_q_quanta_profile
  * @vf: pointer to the VF info
  * @quanta_prof_idx: pointer to the quanta profile index
@@ -2657,33 +2730,28 @@ static int ice_vf_cfg_qs_bw(struct ice_vf *vf, u16 num_queues)
  * The quanta profile is evenly divided by the number of device ports, and then
  * available to the specific PF and VFs. The first profile for each PF is a
  * reserved default profile. Only quanta size of the rest unused profile can be
- * modified.
+ * modified. A profile already programmed with the requested size is reused.
  */
 static int ice_vf_cfg_q_quanta_profile(struct ice_vf *vf, u16 quanta_size,
 				       u16 *quanta_prof_idx)
 {
-	const u16 n_desc = calc_quanta_desc(quanta_size);
 	struct ice_hw *hw = &vf->pf->hw;
-	const u16 n_cmd = 2 * n_desc;
 	struct ice_pf *pf = vf->pf;
 	u16 per_pf, begin_id;
-	u8 n_used;
+	u16 n_desc, n_cmd;
 	u32 reg;
+	int prof;
 
+	n_desc = ice_calc_quanta_desc(hw, quanta_size);
+	n_cmd = 2 * n_desc;
 	per_pf = (GLCOMM_QUANTA_PROF_MAX_INDEX + 1) / hw->dev_caps.num_funcs;
 	begin_id = hw->logical_pf_id * per_pf;
-	n_used = pf->n_quanta_prof_used;
 
-	if (quanta_size == ICE_DFLT_QUANTA) {
-		*quanta_prof_idx = begin_id;
-	} else {
-		if (n_used < per_pf) {
-			*quanta_prof_idx = begin_id + 1 + n_used;
-			pf->n_quanta_prof_used++;
-		} else {
-			return VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
-		}
-	}
+	prof = ice_vf_get_quanta_prof(pf, quanta_size, per_pf);
+	if (prof < 0)
+		return VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
+
+	*quanta_prof_idx = begin_id + prof;
 
 	reg = rd32(hw, GLCOMM_QUANTA_PROF(*quanta_prof_idx));
 	reg &= ~GLCOMM_QUANTA_PROF_QUANTA_SIZE_M;
@@ -3364,6 +3432,11 @@ static int ice_vc_dis_qs_msg(struct ice_vf *vf, u8 *msg)
 		if (ice_is_vf_adq_ena(vf)) {
 			for (tc = ICE_VF_CHNL_START_TC; tc < vf->num_tc; tc++) {
 				vsi = ice_get_vf_adq_vsi(vf, tc);
+				/* no VSI set up behind this channel, so there
+				 * are no Rx rings to stop
+				 */
+				if (!vsi)
+					continue;
 				if (ice_vsi_stop_all_rx_rings(vsi)) {
 					dev_err(ice_pf_to_dev(vsi->back),
 						"Failed to stop all Rx rings on VF ADQ VSI %d\n",
@@ -3569,7 +3642,7 @@ static int ice_vc_cfg_irq_map_msg(struct ice_vf *vf, u8 *msg)
 			if (tc + 1 >= vf->num_tc)
 				goto error_param;
 			if (vector_id == vf->ch[tc + 1].offset) {
-				vsi = pf->vsi[vf->ch[tc + 1].vsi_idx];
+				vsi = ice_get_vf_adq_vsi(vf, tc + 1);
 				tc++;
 			}
 		}
@@ -3628,6 +3701,13 @@ static int ice_vc_cfg_q_bw(struct ice_vf *vf, u8 *msg, u16 msglen)
 	if (qbw->num_queues > min_t(u16, vsi->alloc_txq, vsi->alloc_rxq)) {
 		dev_err(ice_pf_to_dev(vf->pf), "VF-%d trying to configure more than allocated number of queues: %d\n",
 			vf->vf_id, min_t(u16, vsi->alloc_txq, vsi->alloc_rxq));
+		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
+		goto err;
+	}
+
+	if (qbw->num_queues > ARRAY_SIZE(vf->qs_bw)) {
+		dev_err(ice_pf_to_dev(vf->pf), "VF-%d trying to configure more than supported number of queues: %zu\n",
+			vf->vf_id, ARRAY_SIZE(vf->qs_bw));
 		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
 		goto err;
 	}
@@ -3763,11 +3843,10 @@ static int ice_vc_cfg_q_quanta(struct ice_vf *vf, u8 *msg)
 		goto err;
 	}
 
-	if (quanta_size % 64) {
-		dev_err(ice_pf_to_dev(vf->pf), "quanta size should be the product of 64\n");
-		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
-		goto err;
-	}
+	/* Round to the HW granularity instead of rejecting, so that quanta
+	 * sizes recommended by the HAS (e.g. 1300B on 200G) are usable as-is.
+	 */
+	quanta_size = ALIGN(quanta_size, ICE_QUANTA_SIZE_GRAN);
 
 	ret = ice_vf_cfg_q_quanta_profile(vf, quanta_size,
 					  &quanta_prof_id);
@@ -3928,7 +4007,7 @@ static int ice_vc_cfg_qs_msg(struct ice_vf *vf, u8 *msg)
 
 		if (ice_is_vf_adq_ena(vf)) {
 			q_idx = queue_id_tmp;
-			vsi = ice_find_vsi(vf->pf, vf->ch[tc].vsi_num);
+			vsi = ice_get_vf_adq_vsi(vf, tc);
 			if (!vsi)
 				goto error_param;
 		} else {
@@ -5025,8 +5104,9 @@ err:
  */
 static int ice_vc_rdma_msg(struct ice_vf *vf, u8 *msg, u16 len)
 {
-	struct iidc_core_dev_info *rcdi;
 	struct iidc_auxiliary_drv *iadrv;
+	struct iidc_core_dev_info *rcdi;
+	struct auxiliary_device *adev;
 	int ret = -ENODEV;
 
 	rcdi = ICE_FIND_CDEV_INFO(vf->pf, IIDC_RDMA_ID);
@@ -5035,16 +5115,19 @@ static int ice_vc_rdma_msg(struct ice_vf *vf, u8 *msg, u16 len)
 		return -EIO;
 	}
 
-	mutex_lock(&vf->pf->adev_mutex);
-	device_lock(&rcdi->adev->dev);
-	iadrv = ice_get_auxiliary_drv(rcdi);
+	adev = ice_get_adev(rcdi);
+	if (!adev)
+		return ret;
+
+	device_lock(&adev->dev);
+	iadrv = ice_get_auxiliary_drv(adev);
 	if (iadrv && iadrv->vc_receive) {
 		u16 vf_abs_id = ice_abs_vf_id(&vf->pf->hw, vf->vf_id);
 
 		ret = iadrv->vc_receive(rcdi, vf_abs_id, msg, len);
 	}
-	device_unlock(&rcdi->adev->dev);
-	mutex_unlock(&vf->pf->adev_mutex);
+	device_unlock(&adev->dev);
+	ice_put_adev(adev);
 	if (ret)
 		ice_dev_err_errno(ice_pf_to_dev(vf->pf), ret,
 				  "Failed to send message to RDMA peer");
@@ -5068,7 +5151,7 @@ static int ice_vc_cfg_rdma_irq_map_msg(struct ice_vf *vf, u8 *msg)
 	struct virtchnl_rdma_qvlist_info *qvlist =
 		(struct virtchnl_rdma_qvlist_info *)msg;
 	const struct ice_vf_ops *ops = vf->vf_ops;
-	u16 num_msix_per_vf;
+	u16 num_msix;
 	u32 i;
 
 	if (!test_bit(ICE_VF_STATE_ACTIVE, vf->vf_states)) {
@@ -5076,8 +5159,11 @@ static int ice_vc_cfg_rdma_irq_map_msg(struct ice_vf *vf, u8 *msg)
 		goto err;
 	}
 
-	num_msix_per_vf = vf->pf->vfs.num_msix_per;
-	if (qvlist->num_vectors > num_msix_per_vf) {
+	/* The VF's MSI-X allocation can be resized per VF, so bound every
+	 * index by what this VF actually owns, not the PF-wide default.
+	 */
+	num_msix = vf->num_msix;
+	if (qvlist->num_vectors > num_msix) {
 		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
 		goto err;
 	}
@@ -5085,7 +5171,7 @@ static int ice_vc_cfg_rdma_irq_map_msg(struct ice_vf *vf, u8 *msg)
 	for (i = 0; i < qvlist->num_vectors; i++) {
 		struct virtchnl_rdma_qv_info *qv_info = &qvlist->qv_info[i];
 
-		if (qv_info->v_idx >= num_msix_per_vf) {
+		if (qv_info->v_idx >= num_msix) {
 			v_ret = VIRTCHNL_STATUS_ERR_PARAM;
 			goto err;
 		}
@@ -5097,13 +5183,13 @@ static int ice_vc_cfg_rdma_irq_map_msg(struct ice_vf *vf, u8 *msg)
 		}
 
 		if (qv_info->ceq_idx != VIRTCHNL_RDMA_INVALID_QUEUE_IDX &&
-		    qv_info->ceq_idx >= num_msix_per_vf) {
+		    qv_info->ceq_idx >= num_msix) {
 			v_ret = VIRTCHNL_STATUS_ERR_PARAM;
 			goto err;
 		}
 
 		if (qv_info->aeq_idx != VIRTCHNL_RDMA_INVALID_QUEUE_IDX &&
-		    qv_info->aeq_idx >= num_msix_per_vf) {
+		    qv_info->aeq_idx >= num_msix) {
 			v_ret = VIRTCHNL_STATUS_ERR_PARAM;
 			goto err;
 		}
@@ -5269,21 +5355,31 @@ static int ice_vc_dcf_vlan_offload_msg(struct ice_vf *vf, u8 *msg)
 		goto err;
 	}
 
+	if (target_vf == vf) {
+		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
+		goto err_put_target_vf;
+	}
+
+	/* Nested under the DCF VF's cfg_lock held by ice_vc_process_vf_msg().
+	 * Order is always DCF -> target; only one VF can be the DCF.
+	 */
+	mutex_lock_nested(&target_vf->cfg_lock, SINGLE_DEPTH_NESTING);
+
 	if (ice_check_vf_ready_for_cfg(target_vf)) {
 		v_ret = VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
-		goto err_put_target_vf;
+		goto err_unlock_target_vf;
 	}
 
 	target_vsi = ice_get_vf_vsi(target_vf);
 	if (!target_vsi) {
 		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
-		goto err_put_target_vf;
+		goto err_unlock_target_vf;
 	}
 
 	if (ice_vf_is_port_vlan_ena(target_vf) ||
 	    ice_vsi_has_non_zero_vlans(target_vsi)) {
 		v_ret = VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
-		goto err_put_target_vf;
+		goto err_unlock_target_vf;
 	}
 
 	dcf_vlan = &target_vf->dcf_vlan_info;
@@ -5296,7 +5392,7 @@ static int ice_vc_dcf_vlan_offload_msg(struct ice_vf *vf, u8 *msg)
 	} else if (insert_mode == VIRTCHNL_DCF_VLAN_INSERT_PORT_BASED) {
 		if (strip_mode) {
 			v_ret = VIRTCHNL_STATUS_ERR_PARAM;
-			goto err_put_target_vf;
+			goto err_unlock_target_vf;
 		}
 
 		if (dcf_vlan->outer_port_vlan.tpid != offload->tpid ||
@@ -5309,7 +5405,7 @@ static int ice_vc_dcf_vlan_offload_msg(struct ice_vf *vf, u8 *msg)
 		}
 	} else if (insert_mode) {
 		v_ret = VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
-		goto err_put_target_vf;
+		goto err_unlock_target_vf;
 	}
 
 	if (strip_mode == VIRTCHNL_DCF_VLAN_STRIP_DISABLE) {
@@ -5322,7 +5418,7 @@ static int ice_vc_dcf_vlan_offload_msg(struct ice_vf *vf, u8 *msg)
 		    !dcf_vlan->outer_stripping_ena) {
 			if (ice_vsi_is_rxq_crc_strip_dis(target_vsi)) {
 				v_ret = VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
-				goto err_put_target_vf;
+				goto err_unlock_target_vf;
 			}
 			dcf_vlan->outer_stripping_tpid = offload->tpid;
 			dcf_vlan->outer_stripping_ena = 1;
@@ -5330,13 +5426,14 @@ static int ice_vc_dcf_vlan_offload_msg(struct ice_vf *vf, u8 *msg)
 		}
 	} else if (strip_mode) {
 		v_ret = VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
-		goto err_put_target_vf;
+		goto err_unlock_target_vf;
 	}
 
 	if (dcf_vlan->applying)
-		ice_reset_vf(target_vf,
-			     ICE_VF_RESET_NOTIFY | ICE_VF_RESET_LOCK);
+		ice_reset_vf(target_vf, ICE_VF_RESET_NOTIFY);
 
+err_unlock_target_vf:
+	mutex_unlock(&target_vf->cfg_lock);
 err_put_target_vf:
 	ice_put_vf(target_vf);
 err:
@@ -5871,6 +5968,12 @@ ice_dcf_validate_bw(struct ice_pf *pf, struct ice_vf *vf,
 		peak_rate = cfg->shaper.peak;
 		committed_rate = cfg->shaper.committed;
 
+		if (cfg->tc_num >= ICE_MAX_TRAFFIC_CLASS) {
+			dev_err(dev, "TC %u: invalid TC index\n",
+				cfg->tc_num);
+			return -EINVAL;
+		}
+
 		if (!(BIT(cfg->tc_num) & vsi->tc_cfg.ena_tc)) {
 			dev_err(dev, "TC %u: TC is not enabled\n",
 				cfg->tc_num);
@@ -5983,15 +6086,28 @@ static int ice_vc_dcf_config_tc(struct ice_vf *vf, u8 *msg)
 			goto err;
 		}
 
-		if (ice_check_vf_ready_for_cfg(target_vf)) {
+		if (target_vf == vf) {
 			v_ret = VIRTCHNL_STATUS_ERR_PARAM;
 			ice_put_vf(target_vf);
 			goto err;
 		}
 
+		/* Nested under the DCF VF's cfg_lock held by
+		 * ice_vc_process_vf_msg(). Order is always DCF -> target;
+		 * only one VF can be the DCF.
+		 */
+		mutex_lock_nested(&target_vf->cfg_lock, SINGLE_DEPTH_NESTING);
+
+		if (ice_check_vf_ready_for_cfg(target_vf)) {
+			v_ret = VIRTCHNL_STATUS_ERR_PARAM;
+			goto err_unlock_target_vf;
+		}
+
 		if (ice_dcf_cfg_vf_tc_bw_lmt(target_vf, bwcfg_list))
 			v_ret = VIRTCHNL_STATUS_ERR_ADMIN_QUEUE_ERROR;
 
+err_unlock_target_vf:
+		mutex_unlock(&target_vf->cfg_lock);
 		ice_put_vf(target_vf);
 	}
 
@@ -6078,7 +6194,6 @@ ice_vf_get_tc_of_qid(struct ice_vf *vf, unsigned int vf_q_id)
  */
 static struct ice_vsi *ice_vf_get_vsi_of_qid(struct ice_vf *vf, u32 vf_qid)
 {
-	struct ice_pf *pf = vf->pf;
 	int tc;
 
 	if (!ice_is_vf_adq_ena(vf))
@@ -6088,7 +6203,7 @@ static struct ice_vsi *ice_vf_get_vsi_of_qid(struct ice_vf *vf, u32 vf_qid)
 	if (tc < 0)
 		return NULL;
 
-	return pf->vsi[vf->ch[tc].vsi_idx];
+	return ice_get_vf_adq_vsi(vf, tc);
 }
 
 /**
@@ -6176,7 +6291,7 @@ ice_vc_ena_rxq_chunk(struct ice_vf *vf, struct virtchnl_queue_chunk *chunk)
 
 		vsi = ice_vf_get_vsi_of_qid(vf, vf_qid);
 		vsi_qid = ice_vf_get_vsi_qid(vf, vf_qid);
-		if (!vsi || vsi_qid < 0)
+		if (!vsi || vsi_qid < 0 || !ice_vc_isvalid_q_id(vsi, vsi_qid))
 			return -EINVAL;
 
 		err = ice_vf_vsi_ena_single_rxq(vf, vsi, vsi_qid, vf_qid);
@@ -6197,7 +6312,7 @@ ice_vc_ena_txq_chunk(struct ice_vf *vf, struct virtchnl_queue_chunk *chunk)
 	ice_for_each_q_in_chunk(chunk, vf_qid) {
 		vsi = ice_vf_get_vsi_of_qid(vf, vf_qid);
 		vsi_qid = ice_vf_get_vsi_qid(vf, vf_qid);
-		if (!vsi || vsi_qid < 0)
+		if (!vsi || vsi_qid < 0 || !ice_vc_isvalid_q_id(vsi, vsi_qid))
 			return -EINVAL;
 
 		ice_vf_vsi_ena_single_txq(vf, vsi, vsi_qid, vf_qid);
@@ -6269,7 +6384,7 @@ ice_vc_dis_rxq_chunk(struct ice_vf *vf, struct virtchnl_queue_chunk *chunk)
 
 		vsi = ice_vf_get_vsi_of_qid(vf, vf_qid);
 		vsi_qid = ice_vf_get_vsi_qid(vf, vf_qid);
-		if (!vsi || vsi_qid < 0)
+		if (!vsi || vsi_qid < 0 || !ice_vc_isvalid_q_id(vsi, vsi_qid))
 			return -EINVAL;
 
 		err = ice_vf_vsi_dis_single_rxq(vf, vsi, vsi_qid, vf_qid);
@@ -6292,7 +6407,7 @@ ice_vc_dis_txq_chunk(struct ice_vf *vf, struct virtchnl_queue_chunk *chunk)
 
 		vsi = ice_vf_get_vsi_of_qid(vf, vf_qid);
 		vsi_qid = ice_vf_get_vsi_qid(vf, vf_qid);
-		if (!vsi || vsi_qid < 0)
+		if (!vsi || vsi_qid < 0 || !ice_vc_isvalid_q_id(vsi, vsi_qid))
 			return -EINVAL;
 
 		err = ice_vf_vsi_dis_single_txq(vf, vsi, vsi_qid, vf_qid);
@@ -6456,9 +6571,14 @@ static int ice_vc_map_q_vector_msg(struct ice_vf *vf, u8 *msg, u16 msglen)
 
 		/* qv_maps has 2 entries per queue hence the divide by 2 */
 		if (ice_is_vf_adq_ena(vf)) {
-			vsi = vf->pf->vsi[vf->ch[tc].vsi_idx];
+			vsi = ice_get_vf_adq_vsi(vf, tc);
 			vsi_q_id = ice_vf_get_tc_based_qid(i / 2,
 							   vf->ch[tc].offset);
+			if (qv_map->vector_id <
+			    vf->ch[tc].offset + ICE_NONQ_VECS_VF) {
+				v_ret = VIRTCHNL_STATUS_ERR_PARAM;
+				goto error_param;
+			}
 			vector_id = qv_map->vector_id - vf->ch[tc].offset;
 			if (tc + 1 >= vf->num_tc) {
 				v_ret = VIRTCHNL_STATUS_ERR_PARAM;
@@ -8194,6 +8314,7 @@ static int ice_vc_hqos_elems_del(struct ice_vf *vf, u8 *msg)
 	struct ice_sched_node *vsi_node;
 	struct ice_sched_node *node;
 	struct ice_vsi *vsi;
+	u32 vsi_teid;
 	int i, ret;
 
 	vhcl = (struct virtchnl_hqos_cfg_list *)msg;
@@ -8213,6 +8334,18 @@ static int ice_vc_hqos_elems_del(struct ice_vf *vf, u8 *msg)
 	if (!vsi_node) {
 		v_ret = VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
 		goto err;
+	}
+
+	/* The VSI node is the root of the VF's subtree, used as the search
+	 * root below and cached in the VSI context, so the VF must never be
+	 * allowed to delete it. Reject such a request before freeing anything.
+	 */
+	vsi_teid = ICE_TXSCHED_GET_NODE_TEID(vsi_node);
+	for (i = 0; i < vhcl->num_elem; i++) {
+		if (vhcl->cfg[i].teid == vsi_teid) {
+			v_ret = VIRTCHNL_STATUS_ERR_PARAM;
+			goto err;
+		}
 	}
 
 	mutex_lock(&pi->sched_lock);
@@ -8816,19 +8949,44 @@ error_handler:
 		err = ops->remove_vlan_msg(vf, msg);
 		break;
 	case VIRTCHNL_OP_HQOS_ELEMS_ADD:
-		err = ops->hqos_elems_add(vf, msg);
+		if (!ops->hqos_elems_add)
+			err = ice_vc_send_msg_to_vf(vf, v_opcode,
+						    VIRTCHNL_STATUS_ERR_NOT_SUPPORTED,
+						    NULL, 0);
+		else
+			err = ops->hqos_elems_add(vf, msg);
 		break;
 	case VIRTCHNL_OP_HQOS_ELEMS_DEL:
-		err = ops->hqos_elems_del(vf, msg);
+		if (!ops->hqos_elems_del)
+			err = ice_vc_send_msg_to_vf(vf, v_opcode,
+						    VIRTCHNL_STATUS_ERR_NOT_SUPPORTED,
+						    NULL, 0);
+		else
+			err = ops->hqos_elems_del(vf, msg);
 		break;
 	case VIRTCHNL_OP_HQOS_ELEMS_MOVE:
-		err = ops->hqos_elems_move(vf, msg);
+		if (!ops->hqos_elems_move)
+			err = ice_vc_send_msg_to_vf(vf, v_opcode,
+						    VIRTCHNL_STATUS_ERR_NOT_SUPPORTED,
+						    NULL, 0);
+		else
+			err = ops->hqos_elems_move(vf, msg);
 		break;
 	case VIRTCHNL_OP_HQOS_ELEMS_CONF:
-		err = ops->hqos_elems_conf(vf, msg);
+		if (!ops->hqos_elems_conf)
+			err = ice_vc_send_msg_to_vf(vf, v_opcode,
+						    VIRTCHNL_STATUS_ERR_NOT_SUPPORTED,
+						    NULL, 0);
+		else
+			err = ops->hqos_elems_conf(vf, msg);
 		break;
 	case VIRTCHNL_OP_HQOS_TREE_READ:
-		err = ops->hqos_read_tree(vf, msg);
+		if (!ops->hqos_read_tree)
+			err = ice_vc_send_msg_to_vf(vf, v_opcode,
+						    VIRTCHNL_STATUS_ERR_NOT_SUPPORTED,
+						    NULL, 0);
+		else
+			err = ops->hqos_read_tree(vf, msg);
 		break;
 	case VIRTCHNL_OP_GET_SUPPORTED_RXDIDS:
 		err = ops->query_rxdid(vf);

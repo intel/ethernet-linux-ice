@@ -3399,21 +3399,7 @@ int ice_tso(struct ice_tx_buf *first, struct ice_tx_offload_params *off)
 		ip.v6->payload_len = 0;
 	}
 
-	if (skb_shinfo(skb)->gso_type & (SKB_GSO_GRE |
-#ifdef NETIF_F_GSO_PARTIAL
-					 SKB_GSO_GRE_CSUM |
-#endif
-#ifdef NETIF_F_GSO_IPXIP4
-					 SKB_GSO_IPXIP4 |
-					 SKB_GSO_IPXIP6 |
-#else
-#ifdef NETIF_F_GSO_IPIP
-					 SKB_GSO_IPIP |
-					 SKB_GSO_SIT |
-#endif
-#endif /* NETIF_F_GSO_IPXIP4 */
-					 SKB_GSO_UDP_TUNNEL |
-					 SKB_GSO_UDP_TUNNEL_CSUM)) {
+	if (skb_shinfo(skb)->gso_type & ICE_TXD_GSO_TUNNEL_MASK) {
 #ifndef NETIF_F_GSO_PARTIAL
 		if (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_TUNNEL_CSUM) {
 #else
@@ -4125,7 +4111,9 @@ ice_select_queue(struct net_device *netdev, struct sk_buff *skb,
 	struct ice_dcbx_cfg *dcbcfg;
 
 	dcbcfg = &pf->hw.port_info->qos_cfg.local_dcbx_cfg;
-	if (dcbcfg->pfc_mode == ICE_QOS_MODE_DSCP)
+	/* keep TC_PRIO_CONTROL so control frames (LACP etc.) stay untagged */
+	if (dcbcfg->pfc_mode == ICE_QOS_MODE_DSCP &&
+	    skb->priority != TC_PRIO_CONTROL)
 		skb->priority = ice_get_dscp_up(dcbcfg, skb);
 
 #if defined(HAVE_NDO_SELECT_QUEUE_FALLBACK_REMOVED)

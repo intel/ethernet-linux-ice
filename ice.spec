@@ -1,6 +1,6 @@
 Name: ice
 Summary: Intel(R) Ethernet Connection E800 Series Linux Driver
-Version: 2.7.6
+Version: 2.7.14
 Release: 1
 Source: %{name}-%{version}.tar.gz
 Vendor: Intel Corporation

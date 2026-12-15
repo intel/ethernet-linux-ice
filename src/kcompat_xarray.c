@@ -301,7 +301,6 @@ void *xas_load(struct xa_state *xas)
 	}
 	return entry;
 }
-EXPORT_SYMBOL_GPL(xas_load);
 
 #define XA_RCU_FREE	((struct xarray *)1)
 
@@ -365,7 +364,6 @@ bool xas_nomem(struct xa_state *xas, gfp_t gfp)
 	xas->xa_node = XAS_RESTART;
 	return true;
 }
-EXPORT_SYMBOL_GPL(xas_nomem);
 
 /*
  * __xas_nomem() - Drop locks and allocate memory if needed.
@@ -801,7 +799,6 @@ success:
 	if (xas->xa_node)
 		xas_set_offset(xas);
 }
-EXPORT_SYMBOL_GPL(xas_create_range);
 
 static void update_node(struct xa_state *xas, struct xa_node *node,
 		int count, int values)
@@ -903,7 +900,6 @@ void *xas_store(struct xa_state *xas, void *entry)
 	update_node(xas, node, count, values);
 	return first;
 }
-EXPORT_SYMBOL_GPL(xas_store);
 
 /**
  * xas_get_mark() - Returns the state of this mark.
@@ -921,7 +917,6 @@ bool xas_get_mark(const struct xa_state *xas, xa_mark_t mark)
 		return xa_marked(xas->xa, mark);
 	return node_get_mark(xas->xa_node, xas->xa_offset, mark);
 }
-EXPORT_SYMBOL_GPL(xas_get_mark);
 
 /**
  * xas_set_mark() - Sets the mark on this entry and its parents.
@@ -950,7 +945,6 @@ void xas_set_mark(const struct xa_state *xas, xa_mark_t mark)
 	if (!xa_marked(xas->xa, mark))
 		xa_mark_set(xas->xa, mark);
 }
-EXPORT_SYMBOL_GPL(xas_set_mark);
 
 /**
  * xas_clear_mark() - Clears the mark on this entry and its parents.
@@ -982,7 +976,6 @@ void xas_clear_mark(const struct xa_state *xas, xa_mark_t mark)
 	if (xa_marked(xas->xa, mark))
 		xa_mark_clear(xas->xa, mark);
 }
-EXPORT_SYMBOL_GPL(xas_clear_mark);
 
 /**
  * xas_init_marks() - Initialise all marks for the entry
@@ -1009,7 +1002,6 @@ void xas_init_marks(const struct xa_state *xas)
 		mark_inc(mark);
 	}
 }
-EXPORT_SYMBOL_GPL(xas_init_marks);
 
 #ifdef CONFIG_XARRAY_MULTI
 static unsigned int node_get_marks(struct xa_node *node, unsigned int offset)
@@ -1111,7 +1103,6 @@ nomem:
 	xas_destroy(xas);
 	xas_set_err(xas, -ENOMEM);
 }
-EXPORT_SYMBOL_GPL(xas_split_alloc);
 
 /**
  * xas_split() - Split a multi-index entry into smaller entries.
@@ -1173,7 +1164,6 @@ void xas_split(struct xa_state *xas, void *entry, unsigned int order)
 	node->nr_values += values;
 	xas_update(xas, node);
 }
-EXPORT_SYMBOL_GPL(xas_split);
 #endif
 
 /**
@@ -1213,7 +1203,6 @@ void xas_pause(struct xa_state *xas)
 		xas->xa_index++;
 	}
 }
-EXPORT_SYMBOL_GPL(xas_pause);
 
 /*
  * __xas_prev() - Find the previous entry in the XArray.
@@ -1252,7 +1241,6 @@ void *__xas_prev(struct xa_state *xas)
 		xas_set_offset(xas);
 	}
 }
-EXPORT_SYMBOL_GPL(__xas_prev);
 
 /*
  * __xas_next() - Find the next entry in the XArray.
@@ -1291,7 +1279,6 @@ void *__xas_next(struct xa_state *xas)
 		xas_set_offset(xas);
 	}
 }
-EXPORT_SYMBOL_GPL(__xas_next);
 
 /**
  * xas_find() - Find the next present entry in the XArray.
@@ -1355,7 +1342,6 @@ void *xas_find(struct xa_state *xas, unsigned long max)
 		xas->xa_node = XAS_BOUNDS;
 	return NULL;
 }
-EXPORT_SYMBOL_GPL(xas_find);
 
 /**
  * xas_find_marked() - Find the next marked entry in the XArray.
@@ -1457,7 +1443,6 @@ max:
 	xas->xa_node = XAS_RESTART;
 	return NULL;
 }
-EXPORT_SYMBOL_GPL(xas_find_marked);
 
 /**
  * xas_find_conflict() - Find the next present entry in a range.
@@ -1518,7 +1503,6 @@ void *xas_find_conflict(struct xa_state *xas)
 	xas->xa_offset -= xas->xa_sibs;
 	return NULL;
 }
-EXPORT_SYMBOL_GPL(xas_find_conflict);
 
 /**
  * xa_load() - Load an entry from an XArray.
@@ -1541,7 +1525,6 @@ void *xa_load(struct xarray *xa, unsigned long index)
 
 	return entry;
 }
-EXPORT_SYMBOL(xa_load);
 
 static void *xas_result(struct xa_state *xas, void *curr)
 {
@@ -1567,7 +1550,6 @@ void *__xa_erase(struct xarray *xa, unsigned long index)
 	XA_STATE(xas, xa, index);
 	return xas_result(&xas, xa_zero_to_null(xas_store(&xas, NULL)));
 }
-EXPORT_SYMBOL(__xa_erase);
 
 /**
  * xa_erase() - Erase this entry from the XArray.
@@ -1591,7 +1573,6 @@ void *xa_erase(struct xarray *xa, unsigned long index)
 
 	return entry;
 }
-EXPORT_SYMBOL(xa_erase);
 
 /**
  * __xa_store() - Store this entry in the XArray.
@@ -1626,7 +1607,6 @@ void *__xa_store(struct xarray *xa, unsigned long index, void *entry, gfp_t gfp)
 
 	return xas_result(&xas, xa_zero_to_null(curr));
 }
-EXPORT_SYMBOL(__xa_store);
 
 /**
  * xa_store() - Store this entry in the XArray.
@@ -1655,7 +1635,6 @@ void *xa_store(struct xarray *xa, unsigned long index, void *entry, gfp_t gfp)
 
 	return curr;
 }
-EXPORT_SYMBOL(xa_store);
 
 static inline void *__xa_cmpxchg_raw(struct xarray *xa, unsigned long index,
 			void *old, void *entry, gfp_t gfp);
@@ -1681,7 +1660,6 @@ void *__xa_cmpxchg(struct xarray *xa, unsigned long index,
 {
 	return xa_zero_to_null(__xa_cmpxchg_raw(xa, index, old, entry, gfp));
 }
-EXPORT_SYMBOL(__xa_cmpxchg);
 
 static inline void *__xa_cmpxchg_raw(struct xarray *xa, unsigned long index,
 			void *old, void *entry, gfp_t gfp)
@@ -1733,7 +1711,6 @@ int __xa_insert(struct xarray *xa, unsigned long index, void *entry, gfp_t gfp)
 		return errno;
 	return (curr != NULL) ? -EBUSY : 0;
 }
-EXPORT_SYMBOL(__xa_insert);
 
 #ifdef CONFIG_XARRAY_MULTI
 static void xas_set_range(struct xa_state *xas, unsigned long first,
@@ -1819,7 +1796,6 @@ unlock:
 
 	return xas_result(&xas, NULL);
 }
-EXPORT_SYMBOL(xa_store_range);
 
 /**
  * xas_get_order() - Get the order of an entry.
@@ -1849,7 +1825,6 @@ int xas_get_order(struct xa_state *xas)
 	order += xas->xa_node->shift;
 	return order;
 }
-EXPORT_SYMBOL_GPL(xas_get_order);
 
 /**
  * xa_get_order() - Get the order of an entry.
@@ -1872,7 +1847,6 @@ int xa_get_order(struct xarray *xa, unsigned long index)
 
 	return order;
 }
-EXPORT_SYMBOL(xa_get_order);
 #endif /* CONFIG_XARRAY_MULTI */
 
 /**
@@ -1921,7 +1895,6 @@ int __xa_alloc(struct xarray *xa, u32 *id, void *entry,
 
 	return xas_error(&xas);
 }
-EXPORT_SYMBOL(__xa_alloc);
 
 /**
  * __xa_alloc_cyclic() - Find somewhere to store this entry in the XArray.
@@ -1974,7 +1947,6 @@ int __xa_alloc_cyclic(struct xarray *xa, u32 *id, void *entry,
 	}
 	return ret;
 }
-EXPORT_SYMBOL(__xa_alloc_cyclic);
 
 /**
  * __xa_set_mark() - Set this mark on this entry while locked.
@@ -1994,7 +1966,6 @@ void __xa_set_mark(struct xarray *xa, unsigned long index, xa_mark_t mark)
 	if (entry)
 		xas_set_mark(&xas, mark);
 }
-EXPORT_SYMBOL(__xa_set_mark);
 
 /**
  * __xa_clear_mark() - Clear this mark on this entry while locked.
@@ -2012,7 +1983,6 @@ void __xa_clear_mark(struct xarray *xa, unsigned long index, xa_mark_t mark)
 	if (entry)
 		xas_clear_mark(&xas, mark);
 }
-EXPORT_SYMBOL(__xa_clear_mark);
 
 /**
  * xa_get_mark() - Inquire whether this mark is set on this entry.
@@ -2044,7 +2014,6 @@ bool xa_get_mark(struct xarray *xa, unsigned long index, xa_mark_t mark)
 	rcu_read_unlock();
 	return true;
 }
-EXPORT_SYMBOL(xa_get_mark);
 
 /**
  * xa_set_mark() - Set this mark on this entry.
@@ -2062,7 +2031,6 @@ void xa_set_mark(struct xarray *xa, unsigned long index, xa_mark_t mark)
 	__xa_set_mark(xa, index, mark);
 	xa_unlock(xa);
 }
-EXPORT_SYMBOL(xa_set_mark);
 
 /**
  * xa_clear_mark() - Clear this mark on this entry.
@@ -2080,7 +2048,6 @@ void xa_clear_mark(struct xarray *xa, unsigned long index, xa_mark_t mark)
 	__xa_clear_mark(xa, index, mark);
 	xa_unlock(xa);
 }
-EXPORT_SYMBOL(xa_clear_mark);
 
 /**
  * xa_find() - Search the XArray for an entry.
@@ -2118,7 +2085,6 @@ void *xa_find(struct xarray *xa, unsigned long *indexp,
 		*indexp = xas.xa_index;
 	return entry;
 }
-EXPORT_SYMBOL(xa_find);
 
 static bool xas_sibling(struct xa_state *xas)
 {
@@ -2178,7 +2144,6 @@ void *xa_find_after(struct xarray *xa, unsigned long *indexp,
 		*indexp = xas.xa_index;
 	return entry;
 }
-EXPORT_SYMBOL(xa_find_after);
 
 static unsigned int xas_extract_present(struct xa_state *xas, void **dst,
 			unsigned long max, unsigned int n)
@@ -2258,7 +2223,6 @@ unsigned int xa_extract(struct xarray *xa, void **dst, unsigned long start,
 		return xas_extract_marked(&xas, dst, max, n, filter);
 	return xas_extract_present(&xas, dst, max, n);
 }
-EXPORT_SYMBOL(xa_extract);
 
 /**
  * xa_delete_node() - Private interface for workingset code.
@@ -2281,7 +2245,6 @@ void xa_delete_node(struct xa_node *node, xa_update_node_t update)
 
 	xas_store(&xas, NULL);
 }
-EXPORT_SYMBOL_GPL(xa_delete_node);	/* For the benefit of the test suite */
 
 /**
  * xa_destroy() - Free all internal data structures.
@@ -2311,7 +2274,6 @@ void xa_destroy(struct xarray *xa)
 		xas_free_nodes(&xas, xa_to_node(entry));
 	xas_unlock_irqrestore(&xas, flags);
 }
-EXPORT_SYMBOL(xa_destroy);
 
 #ifdef XA_DEBUG
 void xa_dump_node(const struct xa_node *node)

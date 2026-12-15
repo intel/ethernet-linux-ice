@@ -1096,8 +1096,7 @@ ice_dcf_update_acl_rule_info(struct ice_pf *pf, struct ice_aq_desc *desc,
 	case ice_aqc_opc_alloc_acl_tbl:
 		if (pf->hw.acl_tbl)
 			return VIRTCHNL_STATUS_ERR_PARAM;
-		tbl = devm_kzalloc(ice_pf_to_dev(pf), sizeof(*tbl),
-				   GFP_ATOMIC);
+		tbl = kzalloc_obj(*tbl, GFP_ATOMIC);
 		if (!tbl)
 			return VIRTCHNL_STATUS_ERR_PARAM;
 		tbl->id = le16_to_cpu(((struct ice_aqc_acl_generic *)
@@ -1109,14 +1108,13 @@ ice_dcf_update_acl_rule_info(struct ice_pf *pf, struct ice_aq_desc *desc,
 		list_for_each_entry_safe(scen, tmp, &pf->hw.acl_tbl->scens,
 					 list_entry) {
 			list_del(&scen->list_entry);
-			devm_kfree(ice_pf_to_dev(pf), scen);
+			kfree(scen);
 		}
-		devm_kfree(ice_pf_to_dev(pf), pf->hw.acl_tbl);
+		kfree(pf->hw.acl_tbl);
 		pf->hw.acl_tbl = NULL;
 		break;
 	case ice_aqc_opc_alloc_acl_scen:
-		scen = devm_kzalloc(ice_pf_to_dev(pf), sizeof(*scen),
-				    GFP_ATOMIC);
+		scen = kzalloc_obj(*scen, GFP_ATOMIC);
 		if (!scen)
 			return VIRTCHNL_STATUS_ERR_PARAM;
 		INIT_LIST_HEAD(&scen->list_entry);
@@ -1130,7 +1128,7 @@ ice_dcf_update_acl_rule_info(struct ice_pf *pf, struct ice_aq_desc *desc,
 			if (le16_to_cpu(desc->params.dealloc_scen.scen_id) ==
 			    scen->id) {
 				list_del(&scen->list_entry);
-				devm_kfree(ice_pf_to_dev(pf), scen);
+				kfree(scen);
 			}
 		}
 		break;

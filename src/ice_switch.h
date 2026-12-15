@@ -535,6 +535,7 @@ ice_aq_get_recipe_to_profile(struct ice_hw *hw, u32 profile_id, u8 *r_bitmap,
 void ice_init_chk_subscribable_recipe_support(struct ice_hw *hw);
 
 int ice_alloc_recipe(struct ice_hw *hw, u16 *recipe_id);
+int ice_release_single_recipe(struct ice_hw *hw, u16 rid);
 void ice_rule_add_tunnel_metadata(struct ice_adv_lkup_elem *lkup,
 				  struct ice_adv_rule_info *rule_info,
 				  enum ice_sw_tunnel_type tun_type);

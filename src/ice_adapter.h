@@ -14,6 +14,14 @@
 struct pci_dev;
 struct ice_pf;
 
+enum ice_lag_recipe {
+	ICE_LAG_RCP_DFLT_VSI,
+	ICE_LAG_RCP_LPORT,
+	ICE_LAG_RCP_ACT_ACT,
+	ICE_LAG_RCP_PFMAC,
+	ICE_LAG_NUM_RECIPES
+};
+
 /**
  * struct ice_adapter - PCI adapter resources shared across PFs
  * @ptp_gltsyn_time_lock: Spinlock protecting access to the GLTSYN_TIME
@@ -29,6 +37,24 @@ struct ice_pf;
  *                      firmware lock so unrelated AQ commands from the PFs of
  *                      this device block. Scoped per device so AQ traffic on
  *                      other devices is not serialized against this one.
+ * @lag_recipes: shared LAG switch recipe IDs, indexed by enum ice_lag_recipe
+ * @lag_recipe_refcnt: number of PFs currently sharing the LAG recipes above,
+ *                     protected by @whole_dev_lock. The switch recipe table
+ *                     is a single, finite resource shared by every PF on the
+ *                     card, so the recipes are created once, by the first PF
+ *                     to call ice_init_lag(), and freed once, by the last PF
+ *                     to call ice_deinit_lag(), instead of every PF creating
+ *                     its own duplicate set.
+ * @lag_rdma_recipe_id: shared RDMA/RoCEv2 LAG large-action advanced recipe ID
+ * @lag_rdma_recipe_created: @lag_rdma_recipe_id is valid, protected by
+ *                          @whole_dev_lock. Every bond's secondary interface
+ *                          wants the same match template, so the recipe is
+ *                          created on first use and kept until the last PF
+ *                          releases the LAG recipes. It must not be freed
+ *                          when a bond goes away: the PF that created it
+ *                          keeps it in its software recipe list, so a free
+ *                          done by another PF leaves that list stale and
+ *                          the next bond's rule is rejected by firmware.
  */
 struct ice_adapter {
 	refcount_t refcount;
@@ -40,6 +66,11 @@ struct ice_adapter {
 
 	struct mutex whole_dev_lock;
 	struct mutex global_cfg_lock_sw; /* mirrors FW Global Config Lock */
+
+	u16 lag_recipes[ICE_LAG_NUM_RECIPES];
+	unsigned int lag_recipe_refcnt;
+	u16 lag_rdma_recipe_id;
+	bool lag_rdma_recipe_created;
 };
 
 struct ice_adapter *ice_adapter_get(const struct pci_dev *pdev);

@@ -980,13 +980,14 @@ static const struct devlink_param ice_dvl_sched_params[] = {
  * @pf: pointer to pf structure
  * @clk_src: reference clock source to be saved
  *
- * Return: zero when save was successful, negative values otherwise.
+ * Return: zero when save was successful, -EPERM when the Link Default Override
+ * section is not initialized/enabled, other negative values otherwise.
  */
 static int ice_update_tx_clk_src_nvm(struct ice_pf *pf, u8 clk_src)
 {
+	struct ice_aqc_nvm_link_dflt_override data;
 	struct ice_hw *hw = &pf->hw;
 	u32 data_offset;
-	__le16 data;
 	u16 opt1;
 	u8 port;
 	int err;
@@ -996,22 +997,34 @@ static int ice_update_tx_clk_src_nvm(struct ice_pf *pf, u8 clk_src)
 		return err;
 
 	port = hw->port_info->lport;
-	data_offset = ICE_AQC_NVM_LDO_PORT_OPT1_OFFSET(port) * sizeof(u16);
-	/* Read the existing Port Options 1 word for this port */
+	data_offset = ICE_AQC_NVM_LDO_PORT_OPT0_OFFSET(port) * sizeof(u16);
 	err = ice_aq_read_nvm(hw, ICE_AQC_NVM_LINK_DFLT_OVERRIDE_MOD_ID,
 			      data_offset, sizeof(data), &data, true, true,
 			      NULL);
 	if (err)
 		goto exit_release;
 
-	opt1 = le16_to_cpu(data);
+	/* FW consumes Port Options 1 only once the override has been armed
+	 * through UEFI HII; the driver must not arm it on the user's behalf.
+	 */
+	if (!(le16_to_cpu(data.port_options_0) &
+	      ICE_AQC_NVM_LDO_OVR_ENABLE_M)) {
+		err = -EPERM;
+		goto exit_release;
+	}
+
+	opt1 = le16_to_cpu(data.port_options_1);
 	opt1 &= ~ICE_AQC_NVM_LDO_TX_CLK_SRC_M;
 	opt1 |= FIELD_PREP(ICE_AQC_NVM_LDO_TX_CLK_SRC_M, clk_src);
-	data = cpu_to_le16(opt1);
-	/* Write the modified word back, preserving the rest of Port Options */
+	data.port_options_1 = cpu_to_le16(opt1);
+
+	/* Write back only Port Options 1, preserving the rest of the TLV */
+	data_offset = ICE_AQC_NVM_LDO_PORT_OPT1_OFFSET(port) * sizeof(u16);
 	err = ice_write_one_nvm_block(pf, ICE_AQC_NVM_LINK_DFLT_OVERRIDE_MOD_ID,
-				      data_offset, sizeof(data), (u8 *)&data,
-				      true, NULL, NULL);
+				      data_offset,
+				      sizeof(data.port_options_1),
+				      (u8 *)&data.port_options_1, true, NULL,
+				      NULL);
 
 exit_release:
 	ice_release_nvm(hw);
@@ -1052,14 +1065,15 @@ static int ice_devlink_tx_clk_source_get(struct devlink *devlink,
 			      data_offset, sizeof(data), &data, true, true,
 			      NULL);
 	if (err) {
-		/* If read fails, fallback to 'Don't Change' HW default */
-		ctx->val.vu8 = ICE_AQC_NVM_LDO_TX_CLK_SRC_DONT_CHANGE;
-		err = 0;
-	} else {
-		ctx->val.vu8 = FIELD_GET(ICE_AQC_NVM_LDO_TX_CLK_SRC_M,
-					 le16_to_cpu(data));
+		dev_warn(ice_pf_to_dev(pf), "Failed to read Tx reference clock source from flash\n");
+		err = -EIO;
+		goto exit_release_res;
 	}
 
+	ctx->val.vu8 = FIELD_GET(ICE_AQC_NVM_LDO_TX_CLK_SRC_M,
+				 le16_to_cpu(data));
+
+exit_release_res:
 	ice_release_nvm(hw);
 	return err;
 }
@@ -1076,6 +1090,14 @@ static int ice_devlink_tx_clk_source_set(struct devlink *devlink,
 	int err;
 
 	err = ice_update_tx_clk_src_nvm(pf, ctx->val.vu8);
+	if (err == -EPERM) {
+#ifdef HAVE_DEVLINK_PARAMS_SET_EXTACK
+		NL_SET_ERR_MSG_MOD(extack, "Link Default Override is not initialized or enabled. Configure the persistent TX reference clock through UEFI HII first, then retry the tx_clk_source operation.");
+#else
+		dev_err(ice_pf_to_dev(pf), "Link Default Override is not initialized or enabled. Configure the persistent TX reference clock through UEFI HII first, then retry the tx_clk_source operation.\n");
+#endif
+		return err;
+	}
 	if (err) {
 #ifdef HAVE_DEVLINK_PARAMS_SET_EXTACK
 		NL_SET_ERR_MSG_MOD(extack, "Error: Failed to store Tx reference clock configuration in NVM.");

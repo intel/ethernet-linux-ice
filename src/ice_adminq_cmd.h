@@ -2467,12 +2467,13 @@ struct ice_aqc_nvm {
 
 #define ICE_AQC_NVM_MINSREV_MOD_ID		0x130
 #define ICE_AQC_NVM_LINK_DFLT_OVERRIDE_MOD_ID	0x134
-/* AQ module reads exclude the TLV type word, so the per-port Port Options 1
+/* AQ module reads exclude the TLV type word, so the per-port Port Options 0
  * word sits at module word offset 1 + lport * ICE_SR_PFA_LINK_OVERRIDE_WORDS.
  */
-#define ICE_AQC_NVM_LDO_PORT_OPT1_OFFSET(n)	(0x0001 + 10 * (n))
+#define ICE_AQC_NVM_LDO_PORT_OPT0_OFFSET(n)	(0x0001 + 10 * (n))
+#define ICE_AQC_NVM_LDO_PORT_OPT1_OFFSET(n)	(0x0002 + 10 * (n))
+#define ICE_AQC_NVM_LDO_OVR_ENABLE_M		BIT(3)
 #define ICE_AQC_NVM_LDO_TX_CLK_SRC_M		GENMASK(15, 14)
-#define ICE_AQC_NVM_LDO_TX_CLK_SRC_S		14
 #define ICE_AQC_NVM_LDO_TX_CLK_SRC_DONT_CHANGE	0x3
 #define ICE_AQC_NVM_TX_TOPO_MOD_ID		0x14B
 
@@ -2489,6 +2490,11 @@ struct ice_aqc_nvm_minsrev {
 	__le16 nvm_minsrev_h;
 	__le16 orom_minsrev_l;
 	__le16 orom_minsrev_h;
+};
+
+struct ice_aqc_nvm_link_dflt_override {
+	__le16 port_options_0;
+	__le16 port_options_1;
 };
 
 struct ice_aqc_nvm_tx_topo_user_sel {

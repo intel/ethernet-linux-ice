@@ -17,8 +17,12 @@ static void ice_dcbnl_devreset(struct net_device *netdev)
 
 	if (test_bit(ICE_SHUTTING_DOWN, pf->state))
 		return;
-	while (ice_is_reset_in_progress(pf->state))
-		usleep_range(1000, 2000);
+
+	/* A reset in flight will rebuild DCB and reopen the netdev anyway, and
+	 * waiting for it here would block it on the RTNL we are holding.
+	 */
+	if (ice_is_reset_in_progress(pf->state))
+		return;
 
 	dev_close(netdev);
 	netdev_state_change(netdev);
@@ -66,6 +70,7 @@ static int ice_dcbnl_getets(struct net_device *netdev, struct ieee_ets *ets)
 static int ice_dcbnl_setets(struct net_device *netdev, struct ieee_ets *ets)
 {
 	struct ice_pf *pf = ice_netdev_to_pf(netdev);
+	bool prio_tc_ignored = false;
 	struct ice_dcbx_cfg *new_cfg;
 	int bwcfg = 0, bwrec = 0;
 	int err, i;
@@ -83,7 +88,6 @@ static int ice_dcbnl_setets(struct net_device *netdev, struct ieee_ets *ets)
 
 	new_cfg = &pf->hw.port_info->qos_cfg.desired_dcbx_cfg;
 
-	mutex_lock(&pf->tc_mutex);
 #ifdef NETIF_F_HW_TC
 	if (ice_is_adq_active(pf)) {
 		netdev_err(netdev, "can't set DCB configuration when ADQ is active\n");
@@ -102,11 +106,16 @@ static int ice_dcbnl_setets(struct net_device *netdev, struct ieee_ets *ets)
 			/* in DSCP mode up->tc mapping cannot change */
 			new_cfg->etscfg.prio_table[i] = ets->prio_tc[i];
 			new_cfg->etsrec.prio_table[i] = ets->reco_prio_tc[i];
+		} else if (ets->prio_tc[i] != new_cfg->etscfg.prio_table[i]) {
+			prio_tc_ignored = true;
 		}
 		new_cfg->etsrec.tcbwtable[i] = ets->tc_reco_bw[i];
 		bwrec += ets->tc_reco_bw[i];
 		new_cfg->etsrec.tsatable[i] = ets->tc_reco_tsa[i];
 	}
+
+	if (prio_tc_ignored)
+		netdev_warn(netdev, "priority to TC map is fixed in DSCP mode, the requested map is ignored\n");
 
 	if (ice_dcb_bwchk(pf, new_cfg)) {
 		err = -EINVAL;
@@ -138,7 +147,6 @@ static int ice_dcbnl_setets(struct net_device *netdev, struct ieee_ets *ets)
 		err = ICE_DCB_HW_CHG_RST;
 
 ets_out:
-	mutex_unlock(&pf->tc_mutex);
 	return err;
 }
 
@@ -310,7 +318,6 @@ static int ice_dcbnl_setpfc(struct net_device *netdev, struct ieee_pfc *pfc)
 	    !(pf->dcbx_cap & DCB_CAP_DCBX_VER_IEEE))
 		return -EINVAL;
 
-	mutex_lock(&pf->tc_mutex);
 #ifdef NETIF_F_HW_TC
 	if (ice_is_adq_active(pf)) {
 		netdev_err(netdev, "can't set DCB configuration when ADQ is active\n");
@@ -340,7 +347,6 @@ static int ice_dcbnl_setpfc(struct net_device *netdev, struct ieee_pfc *pfc)
 	if (err == ICE_DCB_NO_HW_CHG)
 		err = ICE_DCB_HW_CHG_RST;
 pfc_out:
-	mutex_unlock(&pf->tc_mutex);
 	return err;
 }
 
@@ -866,9 +872,6 @@ static int ice_dcbnl_setapp(struct net_device *netdev, struct dcb_app *app)
 		return -EINVAL;
 	}
 
-	/* grab TC mutex */
-	mutex_lock(&pf->tc_mutex);
-
 	new_cfg = &pf->hw.port_info->qos_cfg.desired_dcbx_cfg;
 	old_cfg = &pf->hw.port_info->qos_cfg.local_dcbx_cfg;
 
@@ -961,7 +964,6 @@ static int ice_dcbnl_setapp(struct net_device *netdev, struct dcb_app *app)
 		ret = ICE_DCB_NO_HW_CHG;
 
 setapp_out:
-	mutex_unlock(&pf->tc_mutex);
 	return ret;
 }
 
@@ -992,7 +994,6 @@ static int ice_dcbnl_delapp(struct net_device *netdev, struct dcb_app *app)
 		return -EINVAL;
 	}
 
-	mutex_lock(&pf->tc_mutex);
 #ifdef NETIF_F_HW_TC
 	if (ice_is_adq_active(pf)) {
 		netdev_err(netdev, "can't set DCB configuration when ADQ is active\n");
@@ -1083,7 +1084,6 @@ static int ice_dcbnl_delapp(struct net_device *netdev, struct dcb_app *app)
 		ret = ICE_DCB_HW_CHG;
 
 delapp_out:
-	mutex_unlock(&pf->tc_mutex);
 	return ret;
 }
 
@@ -1111,7 +1111,6 @@ static u8 ice_dcbnl_cee_set_all(struct net_device *netdev)
 
 	new_cfg = &pf->hw.port_info->qos_cfg.desired_dcbx_cfg;
 
-	mutex_lock(&pf->tc_mutex);
 #ifdef NETIF_F_HW_TC
 	if (ice_is_adq_active(pf)) {
 		netdev_err(netdev, "can't set DCB configuration when ADQ is active\n");
@@ -1129,7 +1128,6 @@ static u8 ice_dcbnl_cee_set_all(struct net_device *netdev)
 	err = ice_pf_dcb_cfg(pf, new_cfg, true);
 
 out:
-	mutex_unlock(&pf->tc_mutex);
 	return (err != ICE_DCB_HW_CHG_RST) ? ICE_DCB_NO_HW_CHG : err;
 }
 
